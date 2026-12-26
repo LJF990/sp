@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Threading.RateLimiting;
 using SecureVideo;
 using SecureVideo.Server;
+using static SecureVideo.Server.ServiceHost;
 
 var vault = new Vault();
 bool localPlayer = args is ["local-player", _, _];
@@ -48,45 +49,9 @@ if (localPlayer)
     localPort = address.Port;
 }
 vault.Use(_ => true);
-var builder = WebApplication.CreateBuilder(localPlayer || localService ? [] : args.Skip(1).ToArray());
 var allowLocalHttp = localPlayer || localService || Environment.GetEnvironmentVariable("SVIDEO_ALLOW_LOCAL_HTTP") == "1";
-builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 16 * 1024);
-if (localPlayer || localService)
-    builder.WebHost.UseUrls($"http://127.0.0.1:{localPort}");
-else if (allowLocalHttp && string.IsNullOrWhiteSpace(builder.Configuration["urls"]))
-    builder.WebHost.UseUrls($"http://127.0.0.1:{defaultPort}");
-builder.Services.AddRateLimiter(options =>
-{
-    options.RejectionStatusCode = 429;
-    options.AddPolicy("login", context => RateLimitPartition.GetFixedWindowLimiter(
-        context.Connection.RemoteIpAddress ?? IPAddress.None,
-        _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
-    options.AddPolicy("grant", context => RateLimitPartition.GetFixedWindowLimiter(
-        context.Connection.RemoteIpAddress ?? IPAddress.None,
-        _ => new FixedWindowRateLimiterOptions { PermitLimit = 120, Window = TimeSpan.FromMinutes(1) }));
-});
-var app = builder.Build();
-app.Use(async (context, next) =>
-{
-    if (!context.Request.IsHttps && !(allowLocalHttp &&
-        context.Connection.LocalIpAddress is { } local && IPAddress.IsLoopback(local) &&
-        context.Connection.RemoteIpAddress is { } remote && IPAddress.IsLoopback(remote)))
-    {
-        context.Response.StatusCode = StatusCodes.Status400BadRequest;
-        return;
-    }
-    context.Response.Headers.CacheControl = "no-store";
-    await next();
-});
-app.UseRateLimiter();
-var authorizations = new AuthorizationService(vault, app.Logger);
-
-app.MapPost("/api/login", (LoginRequest request) => authorizations.Login(request)).RequireRateLimiting("login");
-app.MapPost("/api/challenge", (HttpContext context) => authorizations.Challenge(context)).RequireRateLimiting("grant");
-app.MapPost("/api/grant", (HttpContext context, GrantRequest request) => authorizations.Grant(context, request))
-    .RequireRateLimiting("grant");
-app.MapPost("/api/admin", (HttpContext context, AdminRequest request) => authorizations.Manage(context, request))
-    .RequireRateLimiting("grant");
+var app = Create(vault, localPlayer || localService ? [] : args.Skip(1).ToArray(), allowLocalHttp,
+    localPlayer || localService ? localPort : null);
 if (localService)
 {
     using var parent = Process.GetProcessById(ownerId);
@@ -113,4 +78,58 @@ finally
 {
     await app.StopAsync();
     await app.DisposeAsync();
+}
+
+namespace SecureVideo.Server
+{
+    internal static class ServiceHost
+    {
+        internal const int DefaultPort = 5185;
+
+        internal static WebApplication Create(Vault vault, string[] args, bool allowLocalHttp, int? localPort,
+            System.Security.Cryptography.X509Certificates.X509Certificate2? certificate = null, int? httpsPort = null)
+        {
+            var builder = WebApplication.CreateBuilder(args);
+            builder.WebHost.ConfigureKestrel(options => options.Limits.MaxRequestBodySize = 16 * 1024);
+            if (certificate is not null && httpsPort is int port)
+                builder.WebHost.ConfigureKestrel(options => options.ListenAnyIP(port, endpoint => endpoint.UseHttps(certificate)));
+            else if (localPort is not null)
+                builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, localPort.Value));
+            else if (allowLocalHttp && string.IsNullOrWhiteSpace(builder.Configuration["urls"]))
+                builder.WebHost.UseUrls($"http://127.0.0.1:{DefaultPort}");
+            builder.Services.AddRateLimiter(options =>
+            {
+                options.RejectionStatusCode = 429;
+                options.AddPolicy("login", context => RateLimitPartition.GetFixedWindowLimiter(
+                    context.Connection.RemoteIpAddress ?? IPAddress.None,
+                    _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+                options.AddPolicy("grant", context => RateLimitPartition.GetFixedWindowLimiter(
+                    context.Connection.RemoteIpAddress ?? IPAddress.None,
+                    _ => new FixedWindowRateLimiterOptions { PermitLimit = 120, Window = TimeSpan.FromMinutes(1) }));
+            });
+            var app = builder.Build();
+            app.Use(async (context, next) =>
+            {
+                if (!context.Request.IsHttps && !(allowLocalHttp &&
+                    context.Connection.LocalIpAddress is { } local && IPAddress.IsLoopback(local) &&
+                    context.Connection.RemoteIpAddress is { } remote && IPAddress.IsLoopback(remote)))
+                {
+                    context.Response.StatusCode = StatusCodes.Status400BadRequest;
+                    return;
+                }
+                context.Response.Headers.CacheControl = "no-store";
+                await next();
+            });
+            app.UseRateLimiter();
+            var authorizations = new AuthorizationService(vault, app.Logger);
+
+            app.MapPost("/api/login", (LoginRequest request) => authorizations.Login(request)).RequireRateLimiting("login");
+            app.MapPost("/api/challenge", (HttpContext context) => authorizations.Challenge(context)).RequireRateLimiting("grant");
+            app.MapPost("/api/grant", (HttpContext context, GrantRequest request) => authorizations.Grant(context, request))
+                .RequireRateLimiting("grant");
+            app.MapPost("/api/admin", (HttpContext context, AdminRequest request) => authorizations.Manage(context, request))
+                .RequireRateLimiting("grant");
+            return app;
+        }
+    }
 }

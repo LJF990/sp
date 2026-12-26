@@ -51,7 +51,7 @@ internal sealed class AuthorizationClient : IDisposable
         };
     }
 
-    private static CngKey OpenDevice(string name)
+    internal static CngKey OpenDevice(string name)
     {
         var software = CngProvider.MicrosoftSoftwareKeyStorageProvider;
         if (CngKey.Exists(name, software)) return CngKey.Open(name, software);

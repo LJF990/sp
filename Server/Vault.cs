@@ -5,7 +5,8 @@ namespace SecureVideo.Server;
 
 internal sealed record User(Guid Id, byte[] Salt, byte[] PasswordHash, DateTimeOffset Expires,
     int MaxDevices, bool Enabled, Dictionary<string, byte[]> Devices, HashSet<Guid> Media, bool IsAdministrator = false,
-    bool? AllowOffline = null, Dictionary<Guid, DateTimeOffset>? MediaExpirations = null);
+    bool? AllowOffline = null, Dictionary<Guid, DateTimeOffset>? MediaExpirations = null,
+    bool IsProgrammer = false, Guid? CreatedBy = null);
 internal sealed record VaultData(byte[] SigningKey, Dictionary<string, User> Users, Dictionary<Guid, byte[]> Media)
 {
     public Dictionary<Guid, Guid> MediaOwners { get; init; } = [];
@@ -16,6 +17,7 @@ internal sealed class Vault
     private readonly string directory = Path.GetFullPath(Environment.GetEnvironmentVariable("SVIDEO_VAULT") ??
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SecureVideo.Server"));
     private string Database => Path.Combine(directory, "vault.dat");
+    internal bool Exists => File.Exists(Database);
 
     public void Initialize()
     {

@@ -1,5 +1,5 @@
 using System.Security.Cryptography;
-using System.Text.Json;
+using Stopwatch = System.Diagnostics.Stopwatch;
 using Android.App;
 using Android.Content;
 using Android.Graphics;
@@ -23,23 +23,25 @@ public sealed class MainActivity : Activity
 {
     private const int PickMedia = 10;
     private const int PickConfig = 11;
+    private const int SaveDevice = 12;
     private readonly List<MediaItem> items = [];
     private readonly Handler dispatcher = new(Looper.MainLooper!);
     private readonly CancellationTokenSource lifetime = new();
     private TextView status = null!;
     private ListView list = null!;
     private SurfaceView screen = null!;
+    private FrameLayout videoArea = null!;
+    private int videoWidth, videoHeight;
     private SeekBar progress = null!;
     private Button playPause = null!;
     private MediaPlayer? player;
     private StreamMediaSource? source;
     private CancellationTokenSource? playing;
-    private MobileAuthorization? authorization;
+    private OfflineLicenseStore? licenses;
+    private AlertDialog? passwordDialog;
     private bool prepared;
     private bool seeking;
-    private bool authenticating;
     private bool surfaceReady;
-    private const string ConfigName = "player.json";
     private sealed record MediaItem(Uri Uri, string Document, ZipVideoEntry? Archived)
     {
         public string Name => Archived is null ? Document : Archived.Name;
@@ -61,11 +63,14 @@ public sealed class MainActivity : Activity
         var actions = new LinearLayout(this) { Orientation = Orientation.Horizontal };
         root.AddView(actions);
         AddButton(actions, "添加视频 / ZIP", () => Browse(PickMedia));
-        AddButton(actions, "授权设置", () => Browse(PickConfig));
-        AddButton(actions, "登录", ShowLogin);
+        AddButton(actions, "导入离线授权", () => Browse(PickConfig));
+        AddButton(actions, "导出设备申请", ExportDevice);
         screen = new SurfaceView(this);
         screen.Holder!.AddCallback(new DisplaySurface(this));
-        root.AddView(screen, new LinearLayout.LayoutParams(-1, 0, 3));
+        videoArea = new FrameLayout(this);
+        videoArea.AddView(screen, new FrameLayout.LayoutParams(1, 1, GravityFlags.Center));
+        videoArea.LayoutChange += (_, _) => ResizeVideoSurface();
+        root.AddView(videoArea, new LinearLayout.LayoutParams(-1, 0, 3));
         progress = new SeekBar(this) { Enabled = false };
         progress.StartTrackingTouch += (_, _) => seeking = true;
         progress.StopTrackingTouch += (_, _) =>
@@ -79,6 +84,7 @@ public sealed class MainActivity : Activity
         playPause = AddButton(controls, "暂停", TogglePlayback);
         playPause.Enabled = false;
         AddButton(controls, "停止", StopPlayback);
+        AddButton(controls, "修改密码", ChangePlaybackPassword);
         status = new TextView(this) { Text = "选择本地视频或 ZIP 压缩包" };
         status.SetTextColor(Color.Rgb(175, 179, 255));
         root.AddView(status);
@@ -91,20 +97,16 @@ public sealed class MainActivity : Activity
 
         try
         {
-            string path = ConfigPath();
-            if (File.Exists(path))
-            {
-                var config = JsonSerializer.Deserialize<MobileConfig>(File.ReadAllText(path)) ??
-                    throw new InvalidDataException("授权配置无效。");
-                authorization = new MobileAuthorization(config, FilesDir!.AbsolutePath);
-            }
+            using var embedded = typeof(MainActivity).Assembly.GetManifestResourceStream("SecureVideo.OfflineIssuer");
+            using var reader = embedded is null ? null : new StreamReader(embedded);
+            licenses = new OfflineLicenseStore(Path.Combine(FilesDir!.AbsolutePath, "offline-licenses"),
+                reader?.ReadToEnd() ?? "", OpenOfflineDevice);
         }
         catch (Exception error) { status.Text = error.Message; }
         UpdateProgress();
     }
 
     private int Dp(int value) => (int)(value * Resources!.DisplayMetrics!.Density + .5f);
-    private string ConfigPath() => Path.Combine(FilesDir!.AbsolutePath, ConfigName);
 
     private Button AddButton(LinearLayout row, string label, Action click)
     {
@@ -117,11 +119,118 @@ public sealed class MainActivity : Activity
 
     private void Browse(int request)
     {
-        if (authenticating) return;
         using var picker = new Intent(Intent.ActionOpenDocument);
         picker.AddCategory(Intent.CategoryOpenable);
         picker.SetType("*/*");
         StartActivityForResult(picker, request);
+    }
+
+    private RSA OpenOfflineDevice() => MobileAuthorization.OpenDevice(FilesDir!.AbsolutePath, "offline-v1");
+
+    private EditText AddPasswordField(LinearLayout panel, string hint)
+    {
+        var field = new EditText(this)
+        {
+            Hint = hint,
+            InputType = InputTypes.ClassText | InputTypes.TextVariationPassword
+        };
+        field.SetSingleLine(true);
+        field.SetFilters([new InputFilterLengthFilter(Protocol.MaximumPasswordLength)]);
+        panel.AddView(field);
+        return field;
+    }
+
+    private LinearLayout PasswordForm()
+    {
+        var panel = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        panel.SetPadding(Dp(24), 0, Dp(24), 0);
+        return panel;
+    }
+
+    private void ChangePlaybackPassword()
+    {
+        if (licenses is not { } store || passwordDialog is not null) return;
+        StopPlayback();
+        var settings = store.PlaybackPassword;
+        var panel = PasswordForm();
+        panel.AddView(new TextView(this) { Text = "密码仅在本设备生效。设置后，播放已授权的加密视频时需输入密码。" });
+        var current = settings.IsConfigured ? AddPasswordField(panel, "旧密码") : null;
+        var next = AddPasswordField(panel, "新密码（至少 3 位）");
+        var confirm = AddPasswordField(panel, "确认新密码");
+        var error = new TextView(this);
+        error.SetTextColor(Color.Rgb(255, 150, 150));
+        panel.AddView(error);
+        var dialog = new AlertDialog.Builder(this).SetTitle("修改本机播放密码")!.SetView(panel)!
+            .SetNegativeButton("取消", (_, _) => { })!.SetPositiveButton("保存", (_, _) => { })!.Create()!;
+        passwordDialog = dialog;
+        dialog.DismissEvent += (_, _) =>
+        {
+            if (ReferenceEquals(passwordDialog, dialog)) passwordDialog = null;
+            if (current is not null) current.Text = "";
+            next.Text = confirm.Text = "";
+        };
+        dialog.Window?.AddFlags(WindowManagerFlags.Secure);
+        dialog.Show();
+        var save = dialog.GetButton((int)DialogButtonType.Positive)!;
+        save.Click += async (_, _) =>
+        {
+            save.Enabled = false;
+            string? old = current?.Text;
+            string replacement = next.Text ?? "", confirmation = confirm.Text ?? "";
+            try
+            {
+                await Task.Run(() => settings.Change(old, replacement, confirmation));
+                if (!lifetime.IsCancellationRequested) status.Text = "本机播放密码已保存。";
+                if (dialog.IsShowing) dialog.Dismiss();
+            }
+            catch (Exception failure)
+            {
+                if (dialog.IsShowing) error.Text = failure.Message;
+            }
+            finally { if (dialog.IsShowing) save.Enabled = true; }
+        };
+    }
+
+    private Task<string?> AskPlaybackPassword()
+    {
+        var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var panel = PasswordForm();
+        var field = AddPasswordField(panel, "本机播放密码");
+        var dialog = new AlertDialog.Builder(this).SetTitle("解锁加密视频")!.SetView(panel)!
+            .SetNegativeButton("取消", (_, _) => { })!
+            .SetPositiveButton("解锁", (_, _) => result.TrySetResult(field.Text ?? ""))!.Create()!;
+        passwordDialog = dialog;
+        dialog.DismissEvent += (_, _) =>
+        {
+            field.Text = "";
+            if (ReferenceEquals(passwordDialog, dialog)) passwordDialog = null;
+            result.TrySetResult(null);
+        };
+        dialog.Window?.AddFlags(WindowManagerFlags.Secure);
+        dialog.Show();
+        return result.Task;
+    }
+
+    private async Task<(byte[] Key, DateTimeOffset Expires, string Author)> OpenMemberVideo(
+        OfflineLicenseStore store, Guid video, CancellationToken token)
+    {
+        try { return await Task.Run(() => store.Open(video), token); }
+        catch (PlaybackPasswordRequiredException)
+        {
+            token.ThrowIfCancellationRequested();
+            string password = await AskPlaybackPassword() ?? throw new OperationCanceledException("已取消解锁。");
+            token.ThrowIfCancellationRequested();
+            return await Task.Run(() => store.Open(video, password), token);
+        }
+    }
+
+    private void ExportDevice()
+    {
+        using var picker = new Intent(Intent.ActionCreateDocument);
+        picker.AddCategory(Intent.CategoryOpenable);
+        picker.SetType("application/octet-stream");
+        picker.PutExtra(Intent.ExtraTitle, "设备申请.svrequest");
+        StartActivityForResult(picker, SaveDevice);
     }
 
     protected override async void OnActivityResult(int requestCode, Result resultCode, Intent? data)
@@ -130,21 +239,20 @@ public sealed class MainActivity : Activity
         if (resultCode != Result.Ok || data?.Data is not { } uri || lifetime.IsCancellationRequested) return;
         try
         {
+            if (requestCode == SaveDevice)
+            {
+                using var device = OpenOfflineDevice();
+                using var output = ContentResolver!.OpenOutputStream(uri, "wt") ?? throw new IOException("无法保存设备申请。");
+                output.Write(device.ExportSubjectPublicKeyInfo());
+                status.Text = "已保存设备申请文件，请发给管理员。";
+                return;
+            }
             if (requestCode == PickConfig)
             {
-                StopPlayback();
-                using var input = ContentResolver!.OpenInputStream(uri) ?? throw new IOException("无法读取配置。");
-                var configBytes = new byte[16385];
-                int count = input.ReadAtLeast(configBytes, configBytes.Length, false);
-                if (count > 16384) throw new InvalidDataException("授权配置超过大小限制。");
-                var config = JsonSerializer.Deserialize<MobileConfig>(configBytes.AsSpan(0, count)) ??
-                    throw new InvalidDataException("授权配置无效。");
-                var client = new MobileAuthorization(config, FilesDir!.AbsolutePath);
-                try { File.WriteAllText(ConfigPath(), JsonSerializer.Serialize(config)); }
-                catch { client.Dispose(); throw; }
-                authorization?.Dispose();
-                authorization = client;
-                status.Text = "授权服务器已设置，可以登录。";
+                using var input = ContentResolver!.OpenInputStream(uri) ?? throw new IOException("无法读取授权文件。");
+                if (licenses is null) throw new InvalidOperationException("离线授权不可用。");
+                var permission = licenses.Import(input);
+                status.Text = $"已导入 {permission.Videos.Count} 部视频的授权，有效至 {permission.Expires.ToLocalTime():yyyy-MM-dd HH:mm}。";
                 return;
             }
 
@@ -191,41 +299,9 @@ public sealed class MainActivity : Activity
             items.Select(item => item.ToString()).ToArray());
     }
 
-    private void ShowLogin()
-    {
-        if (authenticating) return;
-        if (authorization is null) { status.Text = "请先通过「授权设置」导入服务器配置。"; return; }
-        var form = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        form.SetPadding(Dp(18), 0, Dp(18), 0);
-        var account = new EditText(this) { Hint = "账号", InputType = InputTypes.ClassText };
-        var password = new EditText(this) { Hint = "密码", InputType = InputTypes.ClassText | InputTypes.TextVariationPassword };
-        form.AddView(account);
-        form.AddView(password);
-        var dialog = new AlertDialog.Builder(this).SetTitle("登录授权账号")!.SetView(form)!
-            .SetNegativeButton("取消", (_, _) => { })!
-            .SetPositiveButton("登录", async (_, _) =>
-            {
-                string secret = password.Text ?? "";
-                password.Text = "";
-                await Login(account.Text ?? "", secret);
-            })!.Create()!;
-        dialog.Show();
-        dialog.Window?.AddFlags(WindowManagerFlags.Secure);
-    }
-
-    private async Task Login(string account, string password)
-    {
-        if (authorization is not { } client || authenticating) return;
-        authenticating = true;
-        StopPlayback();
-        status.Text = "正在登录…";
-        try { await client.Login(account, password, lifetime.Token); status.Text = client.Offline ? "已离线登录" : "已登录"; }
-        catch (Exception error) { if (!lifetime.IsCancellationRequested) status.Text = error.Message; }
-        finally { authenticating = false; }
-    }
-
     private async Task Play(MediaItem item)
     {
+        if (passwordDialog is not null) return;
         StopPlayback();
         if (!surfaceReady) { status.Text = "视频画面尚未就绪，请再点一次。"; return; }
         var request = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
@@ -240,16 +316,20 @@ public sealed class MainActivity : Activity
             file = new DocumentFile(ContentResolver!, item.Uri);
             archive = item.Archived is { } archived ? ZipVideo.Open(file.Stream, archived, token) : null;
             var input = archive ?? file.Stream;
-            (GrantPayload Grant, bool Offline)? lease = null;
-            MobileAuthorization? client = null;
+            DateTimeOffset? expiry = null;
+            string? author = null;
             var header = await Task.Run(() => VideoHeader.ReadIfEncrypted(input), token);
             if (header is not null)
             {
-                client = authorization;
-                if (client?.Session is null) throw new InvalidOperationException("请先设置授权服务器并登录。");
-                lease = await client.Grant(header.MediaId, token);
-                var key = client.Unwrap(lease.Value.Grant);
-                try { decrypted = new EncryptedVideoReader(input, key, header.MediaId); }
+                if (licenses is not { } store) throw new InvalidOperationException("离线授权不可用。");
+                var (key, expires, encryptedBy) = await OpenMemberVideo(store, header.MediaId, token);
+                expiry = expires;
+                author = encryptedBy;
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    decrypted = new EncryptedVideoReader(input, key, header.MediaId);
+                }
                 finally { CryptographicOperations.ZeroMemory(key); }
                 input = decrypted;
             }
@@ -262,16 +342,22 @@ public sealed class MainActivity : Activity
             archive = decrypted = null;
             media.SetDataSource(source);
             media.SetDisplay(screen.Holder);
+            media.VideoSizeChanged += (_, e) =>
+            {
+                if (player == media) SetVideoSize(e.Width, e.Height);
+            };
             media.Prepared += (_, _) =>
             {
                 if (player != media) return;
+                SetVideoSize(media.VideoWidth, media.VideoHeight);
                 prepared = true;
                 progress.Enabled = media.Duration > 0;
                 progress.Max = Math.Max(media.Duration, 1);
                 playPause.Enabled = true;
                 playPause.Text = "暂停";
                 media.Start();
-                status.Text = item.Name;
+                string details = author is null ? item.Name : $"{item.Name} · 加密者：{author}";
+                status.Text = videoWidth > 0 ? $"{details} · {VideoResolution.Describe(videoWidth, videoHeight)}" : details;
             };
             media.Completion += (_, _) =>
             {
@@ -287,7 +373,7 @@ public sealed class MainActivity : Activity
                 status.Text = "此视频无法播放。请检查文件、压缩方式和设备支持的编码。";
             };
             media.PrepareAsync();
-            if (lease is { } granted) _ = MonitorGrant(client!, granted, token);
+            if (expiry is { } expiresAt) _ = MonitorExpiry(expiresAt, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error)
@@ -306,31 +392,42 @@ public sealed class MainActivity : Activity
         }
     }
 
-    private async Task MonitorGrant(MobileAuthorization client, (GrantPayload Grant, bool Offline) lease, CancellationToken token)
+    private void SetVideoSize(int width, int height)
     {
+        if (width < 1 || height < 1 || (width == videoWidth && height == videoHeight)) return;
+        videoWidth = width;
+        videoHeight = height;
+        ResizeVideoSurface();
+    }
+
+    private void ResizeVideoSurface()
+    {
+        if (videoArea.Width < 1 || videoArea.Height < 1) return;
+        int maxWidth = videoArea.Width;
+        int maxHeight = videoArea.Height;
+        var (width, height) = videoWidth > 0 && videoHeight > 0
+            ? VideoResolution.Fit(videoWidth, videoHeight, maxWidth, maxHeight)
+            : (maxWidth, maxHeight);
+        if (screen.LayoutParameters is not FrameLayout.LayoutParams layout ||
+            layout.Width != width || layout.Height != height)
+        {
+            screen.LayoutParameters = new FrameLayout.LayoutParams(width, height, GravityFlags.Center);
+        }
+    }
+
+    private async Task MonitorExpiry(DateTimeOffset expires, CancellationToken token)
+    {
+        var started = DateTimeOffset.UtcNow;
+        var elapsed = Stopwatch.StartNew();
         try
         {
-            while (true)
-            {
-                var deadline = lease.Offline ? lease.Grant.OfflineUntil : lease.Grant.RenewBy;
-                var remaining = deadline - DateTimeOffset.UtcNow;
-                if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("播放许可已到期。");
-                var delay = TimeSpan.FromSeconds(Math.Min(lease.Offline ? 10 : 30, Math.Max(0, remaining.TotalSeconds - 11)));
-                await Task.Delay(delay, token);
-                using var renewal = CancellationTokenSource.CreateLinkedTokenSource(token);
-                remaining = deadline - DateTimeOffset.UtcNow;
-                if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("播放许可已到期。");
-                if (!lease.Offline || !Protocol.IsPermanentOwnerGrant(lease.Grant)) renewal.CancelAfter(remaining);
-                lease = await client.Grant(lease.Grant.Media, renewal.Token);
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception)
-        {
+            while (DateTimeOffset.UtcNow < expires && elapsed.Elapsed < expires - started)
+                await Task.Delay(TimeSpan.FromSeconds(1), token);
             if (token.IsCancellationRequested) return;
             StopPlayback();
-            status.Text = "在线授权验证失败，播放已停止。";
+            status.Text = "离线授权已到期，请导入新的授权文件。";
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     private void UpdateProgress()
@@ -354,6 +451,7 @@ public sealed class MainActivity : Activity
         request?.Cancel();
         request?.Dispose();
         prepared = false;
+        videoWidth = videoHeight = 0;
         seeking = false;
         var media = player;
         player = null;
@@ -368,6 +466,7 @@ public sealed class MainActivity : Activity
     protected override void OnStop()
     {
         StopPlayback();
+        passwordDialog?.Dismiss();
         base.OnStop();
     }
 
@@ -376,7 +475,6 @@ public sealed class MainActivity : Activity
         lifetime.Cancel();
         dispatcher.RemoveCallbacksAndMessages(null);
         StopPlayback();
-        authorization?.Dispose();
         base.OnDestroy();
     }
 

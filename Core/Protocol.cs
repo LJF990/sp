@@ -37,9 +37,9 @@ public static class Protocol
     public static byte[] Password(string password, byte[] salt) =>
         Rfc2898DeriveBytes.Pbkdf2(password, salt, 600_000, HashAlgorithmName.SHA256, 32);
 
-    public static bool CheckPassword(string password, byte[] salt, byte[] hash)
+    public static bool CheckPassword(string password, ReadOnlySpan<byte> salt, ReadOnlySpan<byte> hash)
     {
-        var candidate = Password(password, salt);
+        var candidate = Rfc2898DeriveBytes.Pbkdf2(password, salt, 600_000, HashAlgorithmName.SHA256, 32);
         try { return CryptographicOperations.FixedTimeEquals(candidate, hash); }
         finally { CryptographicOperations.ZeroMemory(candidate); }
     }

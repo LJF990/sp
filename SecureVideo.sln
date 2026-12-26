@@ -9,6 +9,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Server", "Server\Server.csp
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Player", "Player\Player.csproj", "{AAD40BF4-5039-40B8-B830-52802F3EF4A3}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Authorization", "Authorization\Authorization.csproj", "{3BB9BFF1-45A0-497D-BB17-17D9F495310F}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -55,6 +57,18 @@ Global
 		{AAD40BF4-5039-40B8-B830-52802F3EF4A3}.Release|x64.Build.0 = Release|Any CPU
 		{AAD40BF4-5039-40B8-B830-52802F3EF4A3}.Release|x86.ActiveCfg = Release|Any CPU
 		{AAD40BF4-5039-40B8-B830-52802F3EF4A3}.Release|x86.Build.0 = Release|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Debug|x64.Build.0 = Debug|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Debug|x86.Build.0 = Debug|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Release|Any CPU.Build.0 = Release|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Release|x64.ActiveCfg = Release|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Release|x64.Build.0 = Release|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Release|x86.ActiveCfg = Release|Any CPU
+		{3BB9BFF1-45A0-497D-BB17-17D9F495310F}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

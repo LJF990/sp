@@ -240,11 +240,10 @@ internal sealed unsafe class VideoScaler : IDisposable
         int height = frame->height;
         if (width <= 0 || height <= 0 || (long)width * height > 4096L * 2160)
             throw new InvalidDataException("视频分辨率超出支持范围。");
-        double factor = Math.Min(1, Math.Min(1920.0 / width, 1080.0 / height));
-        int outputWidth = Math.Max(1, (int)(width * factor));
-        int outputHeight = Math.Max(1, (int)(height * factor));
+        int outputWidth = width;
+        int outputHeight = height;
         scaler = sws_getCachedContext(scaler, width, height, (AVPixelFormat)frame->format, outputWidth,
-            outputHeight, AVPixelFormat.AV_PIX_FMT_BGRA, (int)SwsFlags.SWS_BILINEAR, null, null, null);
+            outputHeight, AVPixelFormat.AV_PIX_FMT_BGRA, (int)SwsFlags.SWS_BICUBIC, null, null, null);
         if (scaler == null) throw new InvalidDataException("无法转换视频画面。");
 
         int stride = (outputWidth * 4 + 31) & ~31;

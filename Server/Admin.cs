@@ -15,26 +15,16 @@ internal static class Admin
                 Console.WriteLine("授权数据库已初始化。");
                 break;
             case ["export-config", var url, var path]:
-                var pem = vault.Use(state =>
-                {
-                    using var rsa = RSA.Create();
-                    rsa.ImportPkcs8PrivateKey(state.SigningKey, out _);
-                    return rsa.ExportSubjectPublicKeyInfoPem();
-                });
+                var configuration = PlayerConfiguration(vault, url);
                 using (var file = new FileStream(path, FileMode.CreateNew))
-                    JsonSerializer.Serialize(file, new { Server = url, SigningPublicKey = pem });
+                    file.Write(configuration);
                 break;
             case [var command, var account, var days, var devices] when command is "add-user" or "add-admin":
                 if (!ValidAccount(account) || !int.TryParse(days, out var ttl) || ttl is < 1 or > 3650 ||
                     !int.TryParse(devices, out var deviceLimit) || deviceLimit is < 1 or > 20)
                     throw new ArgumentException("账号长度 1–100，到期天数 1–3650，设备上限 1–20。");
                 var password = ReadPassword();
-                if (password.Length is < Protocol.MinimumPasswordLength or > Protocol.MaximumPasswordLength)
-                    throw new ArgumentException($"密码长度须为 {Protocol.MinimumPasswordLength}–{Protocol.MaximumPasswordLength} 个字符。");
-                var salt = RandomNumberGenerator.GetBytes(16);
-                var user = new User(Guid.NewGuid(), salt, Protocol.Password(password, salt),
-                    DateTimeOffset.UtcNow.AddDays(ttl), deviceLimit, true, [], [], command == "add-admin");
-                Update(vault, state => state.Users.Add(Protocol.Account(account), user));
+                CreateAccount(vault, account, password, ttl, deviceLimit, command == "add-admin");
                 Console.WriteLine("账号已创建。");
                 break;
             case ["disable-user", var account]:
@@ -72,6 +62,34 @@ internal static class Admin
             default:
                 throw new ArgumentException("命令：init、export-config URL PATH、add-user ACCOUNT DAYS DEVICES、add-admin ACCOUNT DAYS DEVICES、disable-user ACCOUNT、renew-user ACCOUNT DAYS、reset-devices ACCOUNT、grant ACCOUNT MEDIA_ID、revoke ACCOUNT MEDIA_ID、import ADMIN SOURCE OUTPUT");
         }
+    }
+
+    internal static byte[] PlayerConfiguration(Vault vault, string url)
+    {
+        var pem = vault.Use(state =>
+        {
+            using var rsa = RSA.Create();
+            rsa.ImportPkcs8PrivateKey(state.SigningKey, out _);
+            return rsa.ExportSubjectPublicKeyInfoPem();
+        });
+        return JsonSerializer.SerializeToUtf8Bytes(new { Server = url, SigningPublicKey = pem });
+    }
+
+    internal static void CreateAccount(Vault vault, string account, string password, int days,
+        int devices, bool isAdministrator)
+    {
+        if (!ValidAccount(account) || days is < 1 or > 3650 || devices is < 1 or > 20)
+            throw new ArgumentException("账号长度 1–100，到期天数 1–3650，设备上限 1–20。");
+        if (password.Length is < Protocol.MinimumPasswordLength or > Protocol.MaximumPasswordLength)
+            throw new ArgumentException($"密码长度须为 {Protocol.MinimumPasswordLength}–{Protocol.MaximumPasswordLength} 个字符。");
+        var salt = RandomNumberGenerator.GetBytes(16);
+        var user = new User(Guid.NewGuid(), salt, Protocol.Password(password, salt),
+            DateTimeOffset.UtcNow.AddDays(days), devices, true, [], [], isAdministrator);
+        Update(vault, state =>
+        {
+            if (!state.Users.TryAdd(Protocol.Account(account), user))
+                throw new ArgumentException("账号已存在。");
+        });
     }
 
     public static bool ValidAccount(string? account) => account?.Trim().Length is > 0 and <= 100 &&

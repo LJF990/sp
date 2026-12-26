@@ -33,7 +33,7 @@ internal static partial class Security
 #endif
     }
 
-    public static void LoadFfmpeg()
+    public static string VerifyFfmpeg(bool recording)
     {
         string directory = Path.Combine(AppContext.BaseDirectory, "ffmpeg");
         using var manifest = typeof(Security).Assembly.GetManifestResourceStream("SecureVideo.FFmpegManifest");
@@ -41,9 +41,12 @@ internal static partial class Security
             throw new InvalidOperationException("缺少 FFmpeg 8.1 运行库，请运行 scripts/Install-FFmpeg.ps1 后重新构建。");
         var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(manifest) ??
             throw new InvalidDataException("FFmpeg 校验清单无效。");
-        var files = Directory.GetFiles(directory, "*.dll");
+        var files = Directory.GetFiles(directory, "*.dll").ToList();
+        string recorder = Path.Combine(directory, "ffmpeg.exe");
+        if (hashes.ContainsKey("ffmpeg.exe")) files.Add(recorder);
+        else if (recording) throw new InvalidOperationException("缺少录屏组件，请重新安装播放器。");
         string[] required = ["avutil-60.dll", "swresample-6.dll", "swscale-9.dll", "avcodec-62.dll", "avformat-62.dll", "avfilter-11.dll"];
-        if (files.Length != hashes.Count || required.Any(file => !hashes.ContainsKey(file)))
+        if (files.Count != hashes.Count || required.Any(file => !hashes.ContainsKey(file)))
             throw new InvalidDataException("FFmpeg 运行库不完整。");
         foreach (string file in files)
         {
@@ -52,7 +55,12 @@ internal static partial class Security
                 !Convert.ToHexString(SHA256.HashData(stream)).Equals(expected, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("FFmpeg 运行库未通过完整性校验。");
         }
-        FFmpeg.AutoGen.ffmpeg.RootPath = directory;
+        return recorder;
+    }
+
+    public static void LoadFfmpeg()
+    {
+        FFmpeg.AutoGen.ffmpeg.RootPath = Path.GetDirectoryName(VerifyFfmpeg(false))!;
         if (FFmpeg.AutoGen.ffmpeg.avformat_version() >> 16 != 62)
             throw new InvalidDataException("FFmpeg 运行库版本不兼容。");
     }

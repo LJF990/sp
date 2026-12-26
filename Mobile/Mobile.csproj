@@ -5,12 +5,15 @@
     <OutputType>Exe</OutputType>
     <ApplicationId>com.securevideo.player</ApplicationId>
     <ApplicationTitle>加密视频播放器</ApplicationTitle>
-    <ApplicationVersion>1</ApplicationVersion>
-    <ApplicationDisplayVersion>1.0</ApplicationDisplayVersion>
+    <ApplicationVersion>4</ApplicationVersion>
+    <ApplicationDisplayVersion>1.1.2</ApplicationDisplayVersion>
     <AndroidPackageFormats>apk</AndroidPackageFormats>
     <RuntimeIdentifiers>android-arm64;android-x64</RuntimeIdentifiers>
     <RunAOTCompilation>false</RunAOTCompilation>
     <PublishTrimmed>false</PublishTrimmed>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../Core/Core.csproj" /></ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(OfflineIssuerFile)" LogicalName="SecureVideo.OfflineIssuer" Condition="'$(OfflineIssuerFile)' != ''" />
+  </ItemGroup>
 </Project>

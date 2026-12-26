@@ -8,11 +8,13 @@
     <Resource Include="Assets/*.png" />
     <Resource Include="Assets/app-icon.ico" />
     <ProjectReference Include="../Core/Core.csproj" />
+    <ProjectReference Include="../Server/Server.csproj" />
     <PackageReference Include="FFmpeg.AutoGen" Version="8.1.0" />
     <PackageReference Include="NAudio" Version="2.3.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
     <None Update="player.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
     <EmbeddedResource Include="$(PlayerConfigFile)" LogicalName="SecureVideo.PlayerConfig" Condition="'$(PlayerConfigFile)' != ''" />
+    <EmbeddedResource Include="$(OfflineIssuerFile)" LogicalName="SecureVideo.OfflineIssuer" Condition="'$(OfflineIssuerFile)' != ''" />
     <EmbeddedResource Include="ffmpeg/manifest.json" LogicalName="SecureVideo.FFmpegManifest" Condition="Exists('ffmpeg/manifest.json')" />
     <None Update="ffmpeg/**/*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>

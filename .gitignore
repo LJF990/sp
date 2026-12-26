@@ -7,3 +7,13 @@ artifacts/
 *.partial
 Player/player.json
 *.pfx
+
+# Local authorization data and distributable builds
+vault.dat
+vault.dat.tmp
+vault.lock
+*.svlicense
+*.svrequest
+*.pem
+*.key
+*.apk

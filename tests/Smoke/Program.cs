@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Windows.Threading;
 using SecureVideo;
 using SecureVideo.Player;
+using SecureVideo.Server;
 
 if (args is ["--ui", var embeddedConfig, var testMedia, var localVideo, var role])
 {
@@ -15,6 +16,7 @@ if (args is ["--ui", var embeddedConfig, var testMedia, var localVideo, var role
 if (args is not [var repo]) throw new ArgumentException("传入仓库目录。");
 var work = Path.Combine(repo, "artifacts", "smoke-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(work);
+Environment.SetEnvironmentVariable("SVIDEO_VAULT", Path.Combine(work, "vault"));
 var serverExe = Path.Combine(repo, "Server", "bin", "Release", "net8.0-windows", "Server.exe");
 var ffmpegExe = Path.Combine(repo, "artifacts", "ffmpeg-tools", "ffmpeg.exe");
 var signConfig = Path.Combine(work, "player.json");
@@ -55,6 +57,21 @@ try
     Check(!offline, "在线登录失败");
     Security.LoadFfmpeg();
     TestAudioTempo();
+    foreach (var (width, height) in new[] { (960, 540), (1280, 720), (1920, 1080), (2560, 1440) })
+    {
+        string path = Path.Combine(work, $"resolution-{height}.mp4");
+        Run(ffmpegExe, ["-v", "error", "-f", "lavfi", "-i", $"testsrc2=size={width}x{height}:rate=10",
+            "-frames:v", "2", "-c:v", "mpeg4", path]);
+        using var input = File.OpenRead(path);
+        int frames = 0;
+        new Playback().Run(input, VideoFormat.Mp4, (frame, _, _) =>
+        {
+            Check(frame.Width == width && frame.Height == height, "解码输出没有保留源视频分辨率");
+            frames++;
+        }, _ => { }, timeout.Token);
+        Check(frames > 0, "没有解码分辨率测试画面");
+    }
+    Console.WriteLine("Native playback dimensions verified for 540p, 720p, 1080p and 2K.");
 
     Guid last = default;
     foreach (string extension in new[] { "mp4", "mkv" })
@@ -190,7 +207,7 @@ try
         foreach (var path in Directory.GetFiles(Path.Combine(published, "ffmpeg")))
             File.Copy(path, Path.Combine(testOutput, "ffmpeg", Path.GetFileName(path)));
         File.Delete(Path.Combine(testOutput, "player.json"));
-        Console.WriteLine(Run(Path.Combine(testOutput, "Smoke.exe"), ["--ui", "-", testMediaPath, localVideoPath, "member"], password));
+        Console.WriteLine(Run(Path.Combine(testOutput, "Smoke.exe"), ["--ui", signConfig, testMediaPath, localVideoPath, "member"], password));
         Console.WriteLine("obfuscated player with embedded configuration passed");
     }
 
@@ -270,9 +287,39 @@ static void TestWindow(string config, string password, string video, string plai
                 Check(login.IsEnabled, "配置加载后登录按钮不可用");
                 var panel = (System.Windows.Controls.Border)window.FindName("AdminPanel");
                 Check(panel.Visibility == System.Windows.Visibility.Collapsed, "登录前管理员面板可见");
-                ((System.Windows.Controls.TextBox)window.FindName("Account")).Text = administrator ? "test-admin" : "smoke";
-                ((System.Windows.Controls.PasswordBox)window.FindName("Password")).Password = password;
-                login.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                if (administrator)
+                {
+                    ((System.Windows.Controls.TextBox)window.FindName("Account")).Text = "test-admin";
+                    ((System.Windows.Controls.PasswordBox)window.FindName("Password")).Password = password;
+                    login.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                }
+                else
+                {
+                    using var device = RSA.Create(2048);
+                    var deviceParameters = device.ExportParameters(true);
+                    var publicKey = JsonSerializer.Deserialize<PlayerConfig>(File.ReadAllText(config))!.SigningPublicKey;
+                    string storePath = Path.Combine(Path.GetDirectoryName(config)!, "offline-ui-licenses");
+                    var store = new OfflineLicenseStore(storePath, publicKey, () =>
+                    {
+                        var copy = RSA.Create();
+                        copy.ImportParameters(deviceParameters);
+                        return copy;
+                    });
+                    using var input = File.OpenRead(video);
+                    Guid id = VideoHeader.Read(input).MediaId;
+                    var bytes = new Vault().Use(state =>
+                    {
+                        using var signer = RSA.Create();
+                        signer.ImportPkcs8PrivateKey(state.SigningKey, out _);
+                        return OfflineLicense.Issue(new() { [id] = new(state.Media[id], "test-admin") },
+                            "smoke", 1, signer, device, DateTimeOffset.UtcNow);
+                    });
+                    store.Import(new MemoryStream(bytes));
+                    typeof(MainWindow).GetField("licenses",
+                        System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.SetValue(window, store);
+                    ((System.Windows.Controls.Button)window.FindName("GuestButton")).RaiseEvent(
+                        new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                }
                 var open = (System.Windows.Controls.Button)window.FindName("OpenButton");
                 await Until(() => open.IsEnabled);
                 var method = typeof(MainWindow).GetMethod("OpenVideoAsync",
@@ -305,8 +352,10 @@ static void TestWindow(string config, string password, string video, string plai
                 {
                     await (Task)method.Invoke(window, [foreignVideo])!;
                     var status = (System.Windows.Controls.TextBlock)window.FindName("Status");
-                    Check(status.Text.StartsWith("权限不足", StringComparison.Ordinal) && image.Source is null &&
-                        panel.IsVisible, "其他管理员的加密视频未被正确拒绝");
+                    bool denied = status.Text.Contains("缺少有效的离线授权", StringComparison.Ordinal) ||
+                        status.Text.Contains("尚未配置发行方公钥", StringComparison.Ordinal);
+                    Check(denied && image.Source is null && panel.IsVisible,
+                        $"其他管理员的加密视频未被正确拒绝：{status.Text}");
                 }
                 var renamed = Path.ChangeExtension(video, ".renamed.mkv");
                 File.Copy(video, renamed, overwrite: true);
@@ -363,8 +412,8 @@ static void TestWindow(string config, string password, string video, string plai
                 var logout = (System.Windows.Controls.Button)window.FindName("LogoutButton");
                 logout.RaiseEvent(new System.Windows.RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
                 Check(panel.Visibility == System.Windows.Visibility.Collapsed, "退出后管理员面板可见");
-                Check(((System.Windows.Controls.TextBox)window.FindName("Account")).Text == (administrator ? "test-admin" : "smoke"),
-                    "返回登录页后未保留上次账号");
+                Check(((System.Windows.Controls.TextBox)window.FindName("Account")).Text == (administrator ? "test-admin" : ""),
+                    "返回登录页后的管理账号显示不正确");
 
                 async Task CheckPlaylist()
                 {

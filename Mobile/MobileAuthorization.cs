@@ -45,7 +45,7 @@ internal sealed class MobileAuthorization : IDisposable
         };
     }
 
-    private static Rsa OpenDevice(string files, string server)
+    internal static Rsa OpenDevice(string files, string server)
     {
         const string alias = "SecureVideo.DeviceProtection";
         using var keyStore = KeyStore.GetInstance("AndroidKeyStore")!;

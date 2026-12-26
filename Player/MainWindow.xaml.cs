@@ -1,15 +1,17 @@
 using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
-using System.Text.Json;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Automation;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using SecureVideo.Server;
 
 namespace SecureVideo.Player;
 
@@ -17,9 +19,11 @@ public partial class MainWindow : Window
 {
     private readonly CancellationTokenSource lifetime = new();
     private readonly DispatcherTimer controlsIdleTimer = new() { Interval = TimeSpan.FromSeconds(3) };
-    private AuthorizationClient? authorization;
-    private Uri? serverAddress;
-    private LoginResponse? session;
+    private sealed record PlayerSession(Guid Subject, bool IsAdministrator, bool IsProgrammer = false);
+    private readonly OfflineAdministrator administrator = new();
+    private readonly string issuer = ReadIssuer();
+    private OfflineLicenseStore? licenses;
+    private PlayerSession? session;
     private CancellationTokenSource? playbackCancellation;
     private Task? activePlayback;
     private int playbackRequest;
@@ -33,11 +37,11 @@ public partial class MainWindow : Window
     private bool seeking;
     private bool updating;
     private bool ffmpegLoaded;
+    private double toolsWidth = 338;
 
     private static readonly double[] Speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
     private bool muted;
     private bool fullscreen;
-    private bool offlineLogin;
     private bool offlinePlayback;
     private string? outputFolder;
     private WindowState previousWindowState;
@@ -57,58 +61,216 @@ public partial class MainWindow : Window
     private void OnSourceInitialized(object? sender, EventArgs e)
     {
         window = new WindowInteropHelper(this).Handle;
+        FitInitialWindow();
         protectedWindow = Security.ProtectWindow(window);
         Protection.Text = protectedWindow ? "录屏保护已启用" : "录屏保护不可用";
         if (!protectedWindow)
         {
-            ProtectionBadge.Background = new SolidColorBrush(Color.FromRgb(57, 33, 39));
-            Protection.Foreground = new SolidColorBrush(Color.FromRgb(255, 169, 174));
+            ProtectionBadge.Background = new SolidColorBrush(Color.FromRgb(255, 238, 241));
+            Protection.Foreground = new SolidColorBrush(Color.FromRgb(156, 30, 58));
         }
         try
         {
             if (!protectedWindow) throw new InvalidOperationException("当前 Windows 会话无法保护播放窗口。");
-            var configFile = Path.Combine(AppContext.BaseDirectory, "player.json");
-            using var embedded = typeof(MainWindow).Assembly.GetManifestResourceStream("SecureVideo.PlayerConfig");
-            using var configStream = embedded ?? (File.Exists(configFile) ? File.OpenRead(configFile) :
-                throw new InvalidOperationException("缺少 player.json，请使用开发者工具导出播放器配置。"));
-            var config = JsonSerializer.Deserialize<PlayerConfig>(configStream) ??
-                throw new InvalidDataException("播放器配置无效。");
-            authorization = new AuthorizationClient(config);
-            serverAddress = new Uri(config.Server);
-            Account.Text = authorization.LastAccount ?? "";
+            licenses = new OfflineLicenseStore(Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "SecureVideo", "OfflineLicenses"), issuer, OpenOfflineDevice);
             LoginButton.IsEnabled = true;
-            if (Account.Text.Length == 0) Account.Focus();
-            else Password.Focus();
+            ImportButton.IsEnabled = GuestButton.IsEnabled = true;
         }
         catch (Exception error) { Status.Text = error.Message; }
     }
 
-    private async void LoginClick(object sender, RoutedEventArgs e)
+    private void FitInitialWindow()
     {
-        if (authorization is null || string.IsNullOrWhiteSpace(Account.Text) || Password.Password.Length == 0)
-        {
-            Status.Text = "请输入账号和密码。";
-            return;
-        }
-        LoginButton.IsEnabled = false;
-        Status.Text = "正在验证账号…";
-        string password = Password.Password;
-        Password.Clear();
+        var workArea = MonitorWorkArea.GetBounds(window, workArea: true);
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double width = workArea is { } pixels ? pixels.Width / dpi.DpiScaleX : SystemParameters.WorkArea.Width;
+        double height = workArea is { } screen ? screen.Height / dpi.DpiScaleY : SystemParameters.WorkArea.Height;
+        MinWidth = Math.Min(MinWidth, width);
+        MinHeight = Math.Min(MinHeight, height);
+        Width = Math.Clamp(width * 0.85, MinWidth, width);
+        Height = Math.Clamp(height * 0.85, MinHeight, height);
+    }
+
+    private static RSA OpenOfflineDevice()
+    {
+        using var key = AuthorizationClient.OpenDevice("SecureVideo.OfflineDevice.v1");
+        return new RSACng(key);
+    }
+
+    private void ExportDeviceClick(object sender, RoutedEventArgs e)
+    {
+        if (licenses is null) return;
+        var save = new SaveFileDialog { Filter = "设备申请 (*.svrequest)|*.svrequest", DefaultExt = ".svrequest", FileName = "设备申请" };
+        if (save.ShowDialog(this) != true) return;
         try
         {
-            if (serverAddress is { IsLoopback: true, Scheme: "http" } localServer)
-                await LocalAuthorizationService.EnsureReadyAsync(localServer.Port, lifetime.Token);
-            var login = await authorization.LoginAsync(Account.Text, password, lifetime.Token);
-            if (lifetime.IsCancellationRequested) return;
-            session = login.Session;
-            offlineLogin = login.Offline;
+            using var device = OpenOfflineDevice();
+            OfflineLicenseStore.WriteFile(save.FileName, device.ExportSubjectPublicKeyInfo());
+            Status.Text = "已保存设备申请文件，请发给管理员。";
+        }
+        catch (Exception error) { Status.Text = error.Message; }
+    }
+
+    private static string ReadIssuer()
+    {
+        using var stream = typeof(MainWindow).Assembly.GetManifestResourceStream("SecureVideo.OfflineIssuer");
+        if (stream is null) return "";
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
+    }
+
+    private void GuestClick(object sender, RoutedEventArgs e)
+    {
+        session = new(Guid.Empty, false);
+        UpdateLayoutState();
+        Status.Text = "可直接播放本地视频，或导入授权后播放加密视频。";
+    }
+
+    private void ImportLicenseClick(object sender, RoutedEventArgs e)
+    {
+        if (licenses is null) return;
+        var picker = new OpenFileDialog { Filter = "离线授权 (*.svlicense)|*.svlicense" };
+        if (picker.ShowDialog(this) != true) return;
+        try
+        {
+            using var file = File.OpenRead(picker.FileName);
+            var permission = licenses.Import(file);
+            session ??= new(Guid.Empty, false);
             UpdateLayoutState();
-            Status.Text = login.Offline ? "已离线登录。加密视频需已有离线许可。" :
-                session.IsAdministrator ? "管理员已联网登录" : "已登录";
+            Status.Text = $"已导入 {permission.Videos.Count} 部视频的授权，有效至 {permission.Expires.ToLocalTime():yyyy-MM-dd HH:mm}。";
+        }
+        catch (Exception error) { Status.Text = error.Message; }
+    }
+
+    private async void ChangePlaybackPasswordClick(object sender, RoutedEventArgs e)
+    {
+        if (licenses is not { } store || session?.IsAdministrator == true) return;
+        try
+        {
+            playbackRequest++;
+            playbackCancellation?.Cancel();
+            if (activePlayback is { } running) await running;
+            var dialog = new PlaybackPasswordDialog(this, store.PlaybackPassword);
+            try
+            {
+                if (dialog.ShowDialog() == true) Status.Text = "本机播放密码已保存。";
+            }
+            finally { dialog.Clear(); }
+        }
+        catch (Exception error) { Status.Text = error.Message; }
+    }
+
+    private async Task<(byte[] Key, DateTimeOffset Expires, string Author)> OpenMemberVideo(
+        OfflineLicenseStore store, Guid video, CancellationToken token, Task startSignal)
+    {
+        try { return await Task.Run(() => store.Open(video), token); }
+        catch (PlaybackPasswordRequiredException)
+        {
+            token.ThrowIfCancellationRequested();
+            await startSignal;
+            token.ThrowIfCancellationRequested();
+            var dialog = new PlaybackPasswordDialog(this);
+            try
+            {
+                if (dialog.ShowDialog() != true) throw new OperationCanceledException("已取消解锁。");
+                token.ThrowIfCancellationRequested();
+                string password = dialog.CurrentPassword;
+                return await Task.Run(() => store.Open(video, password), token);
+            }
+            finally { dialog.Clear(); }
+        }
+    }
+
+    private int loginGeneration;
+
+    private void ShowLoginClick(object sender, RoutedEventArgs e)
+    {
+        if (session is not null) return;
+        LoginOverlay.Visibility = Visibility.Visible;
+        LoginOverlay.UpdateLayout();
+        LayoutRoot.IsEnabled = false;
+        LoginMessage.Text = licenses is null ? Status.Text : "";
+        if (Account.Text.Length == 0) Account.Focus();
+        else Password.Focus();
+    }
+
+    private void CloseLoginClick(object sender, RoutedEventArgs e)
+    {
+        loginGeneration++;
+        ClearLoginPassword();
+        LoginMessage.Text = "";
+        LoginOverlay.Visibility = Visibility.Collapsed;
+        LayoutRoot.IsEnabled = true;
+        LoginButton.IsEnabled = licenses is not null;
+        if (session is null) ShowLoginButton.Focus();
+    }
+
+    private void TogglePasswordClick(object sender, RoutedEventArgs e)
+    {
+        bool revealed = PasswordEye.IsChecked == true;
+        if (revealed)
+        {
+            VisiblePassword.Text = Password.Password;
+            Password.Clear();
+            UpdatePasswordVisibility(true);
+            VisiblePassword.Focus();
+            VisiblePassword.CaretIndex = VisiblePassword.Text.Length;
+        }
+        else
+        {
+            Password.Password = VisiblePassword.Text;
+            VisiblePassword.Clear();
+            UpdatePasswordVisibility(false);
+            Password.Focus();
+        }
+    }
+
+    private void UpdatePasswordVisibility(bool revealed)
+    {
+        VisiblePassword.Visibility = revealed ? Visibility.Visible : Visibility.Collapsed;
+        Password.Visibility = revealed ? Visibility.Collapsed : Visibility.Visible;
+        string action = revealed ? "隐藏密码" : "显示密码";
+        PasswordEye.ToolTip = action;
+        AutomationProperties.SetName(PasswordEye, action);
+    }
+
+    private void ClearLoginPassword()
+    {
+        Password.Clear();
+        VisiblePassword.Clear();
+        PasswordEye.IsChecked = false;
+        UpdatePasswordVisibility(false);
+    }
+
+    private async void LoginClick(object sender, RoutedEventArgs e)
+    {
+        if (LoginOverlay.Visibility != Visibility.Visible || !LoginButton.IsEnabled) return;
+        string password = PasswordEye.IsChecked == true ? VisiblePassword.Text : Password.Password;
+        if (string.IsNullOrWhiteSpace(Account.Text) || password.Length == 0)
+        {
+            LoginMessage.Text = "请输入账号和密码。";
+            return;
+        }
+        int generation = ++loginGeneration;
+        LoginButton.IsEnabled = false;
+        LoginMessage.Text = "正在验证账号…";
+        string account = Account.Text;
+        ClearLoginPassword();
+        try
+        {
+            var subject = await Task.Run(() => administrator.Login(account, password), lifetime.Token);
+            if (lifetime.IsCancellationRequested || generation != loginGeneration) return;
+            RefreshManagedAccounts(subject.Id);
+            session = new(subject.Id, true, subject.IsProgrammer);
+            CloseLoginClick(sender, e);
+            UpdateLayoutState();
+            Status.Text = subject.IsProgrammer ? "程序员已离线登录。" : "管理员已离线登录。";
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-        catch (Exception error) { Status.Text = error.Message; }
-        finally { LoginButton.IsEnabled = true; }
+        catch (Exception error) { if (generation == loginGeneration) LoginMessage.Text = error.Message; }
+        finally { if (generation == loginGeneration) LoginButton.IsEnabled = true; }
     }
 
     private async void OpenClick(object sender, RoutedEventArgs e)
@@ -207,7 +369,7 @@ public partial class MainWindow : Window
         playlist.Sort(PlaylistFiles.Compare);
         PlaylistList.ItemsSource = playlist.ToArray();
         PlaylistList.SelectedItem = selected ?? playlist[0];
-        PlaylistCount.Text = $"{playlist.Count} 个";
+        PlaylistCount.Text = $"共 {playlist.Count} 集";
         UpdateSidePanels();
         return added;
     }
@@ -244,33 +406,102 @@ public partial class MainWindow : Window
         if (activePlayback is not null) await activePlayback;
         if (request != playbackRequest || session is null || lifetime.IsCancellationRequested) return;
 
-        PlaylistList.SelectedItem = playlist.Find(requested => StringComparer.OrdinalIgnoreCase.Equals(Identity(entry), Identity(requested)));
-        if (PlaylistList.SelectedItem is { } selected) PlaylistList.ScrollIntoView(selected);
-        var started = OpenEntryAsync(entry);
+        var started = PlaySequenceAsync(entry, request);
         activePlayback = started;
         try { await started; }
         finally { if (ReferenceEquals(activePlayback, started)) activePlayback = null; }
     }
 
+    private TaskCompletionSource<bool>? nextDecision;
+
+    private void AutoNextOff(object sender, RoutedEventArgs e)
+    {
+        if (nextDecision is null) return;
+        playbackCancellation?.Cancel();
+        Status.Text = "已取消连续播放。";
+    }
+    private void PlayNextNow(object sender, RoutedEventArgs e) => nextDecision?.TrySetResult(true);
+    private void IgnoreNextPanelClick(object sender, MouseButtonEventArgs e) => e.Handled = true;
+
+    private async Task PlaySequenceAsync(PlaylistEntry entry, int request)
+    {
+        bool automatic = false;
+        try
+        {
+            while (request == playbackRequest && session is not null && !lifetime.IsCancellationRequested)
+            {
+                var match = playlist.Find(item => StringComparer.OrdinalIgnoreCase.Equals(Identity(item), Identity(entry)));
+                if (match is null) break;
+                if (!automatic) SelectEntry(match);
+                if (!await OpenEntryAsync(match, automatic) || request != playbackRequest ||
+                    AutoNext.IsChecked != true || Loop.IsChecked == true) break;
+                int index = playlist.IndexOf(match);
+                if (index < 0 || index + 1 >= playlist.Count) break;
+                entry = playlist[index + 1];
+                automatic = true;
+            }
+        }
+        finally
+        {
+            if (fullscreen && !lifetime.IsCancellationRequested) ToggleFullscreen();
+        }
+    }
+
+    private void SelectEntry(PlaylistEntry entry)
+    {
+        PlaylistList.SelectedItem = entry;
+        PlaylistList.ScrollIntoView(entry);
+    }
+
+    private async Task WaitForNextAsync(PlaylistEntry next, CancellationToken token)
+    {
+        var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        nextDecision = decision;
+        NextTitle.Text = next.FileName;
+        NextTitle.ToolTip = next.Location;
+        NextPanel.Visibility = Visibility.Visible;
+        var elapsed = Stopwatch.StartNew();
+        for (int seconds = 3; seconds > 0; seconds--)
+        {
+            CountdownLabel.Text = $"{seconds} 秒后播放下一节";
+            var delay = TimeSpan.FromSeconds(4 - seconds) - elapsed.Elapsed;
+            if (delay <= TimeSpan.Zero) continue;
+            if (await Task.WhenAny(decision.Task, Task.Delay(delay, token)) == decision.Task) break;
+            token.ThrowIfCancellationRequested();
+        }
+        token.ThrowIfCancellationRequested();
+        CountdownLabel.Text = "正在加载下一节…";
+    }
+
+    private void HideCountdown()
+    {
+        nextDecision = null;
+        NextPanel.Visibility = Visibility.Collapsed;
+    }
+
     private Task OpenVideoAsync(string path) => OpenEntryAsync(new PlaylistEntry(path));
 
-    private async Task OpenEntryAsync(PlaylistEntry entry)
+    private async Task<bool> OpenEntryAsync(PlaylistEntry entry, bool automatic = false)
     {
-        if (authorization is not { } client || session is not { } current || playbackCancellation is not null) return;
+        if (licenses is not { } store || session is not { } current || playbackCancellation is not null) return false;
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         playbackCancellation = cancel;
         UpdateLayoutState();
         StopButton.IsEnabled = true;
-        StopButton.Tag = Asset("stop");
         FileNameLabel.Text = entry.FileName;
+        ResolutionLabel.Visibility = Visibility.Collapsed;
+        VideoAuthorLabel.Visibility = Visibility.Collapsed;
         FileBadge.ToolTip = entry.Location;
-        Status.Text = "正在获取播放许可…";
+        SourceLabel.Text = entry.Archived is null ? "本地视频" : "ZIP 视频";
+        Status.Text = automatic ? "正在预加载下一节…" : "正在获取播放许可…";
+        var startSignal = automatic ? WaitForNextAsync(entry, cancel.Token) : Task.CompletedTask;
         try
         {
             VerifyPlaybackProtection();
             if (!ffmpegLoaded) { Security.LoadFfmpeg(); ffmpegLoaded = true; }
-            using var source = File.OpenRead(entry.FullPath);
-            using var archiveVideo = entry.Archived is { } item ? ZipVideo.Open(source, item, cancel.Token) : null;
+            using var source = await Task.Run(() => File.OpenRead(entry.FullPath), cancel.Token);
+            using var archiveVideo = entry.Archived is { } item
+                ? await Task.Run(() => ZipVideo.Open(source, item, cancel.Token), cancel.Token) : null;
             var input = archiveVideo ?? source;
             (VideoHeader? Header, VideoFormat? PlainFormat) ReadFormat()
             {
@@ -278,32 +509,46 @@ public partial class MainWindow : Window
                 return encrypted is null ? (null, LocalVideo.Detect(input)) : (encrypted, null);
             }
             // The first read of a ZIP entry can decompress a block, even for a short signature.
-            var (header, localFormat) = archiveVideo is null ? ReadFormat() :
-                await Task.Run(ReadFormat, cancel.Token);
+            var (header, localFormat) = await Task.Run(ReadFormat, cancel.Token);
             if (header is null)
             {
-                Status.Text = "正在播放";
-                await PlayStreamAsync(input, localFormat!.Value, cancel.Token);
+                await PlayStreamAsync(input, localFormat!.Value, entry, startSignal, "正在播放", cancel.Token);
                 Status.Text = "播放结束。";
-                return;
+                return !cancel.IsCancellationRequested;
             }
-            var license = await client.GrantAsync(current, header.MediaId, cancel.Token);
-            cancel.Token.ThrowIfCancellationRequested();
-            offlinePlayback = license.Offline;
-            Status.Text = offlinePlayback ? "正在离线播放" : "正在播放";
-            StatusIcon.Source = Asset(license.Offline ? "offline" : "online");
-
-            var key = client.Unwrap(license.Grant);
+            if (recordingActive)
+                throw new InvalidOperationException("请先停止录屏，再播放加密视频。");
+            (byte[] Key, DateTimeOffset Expires, string Author)? owned = null;
+            if (current.IsAdministrator)
+            {
+                try
+                {
+                    var own = await Task.Run(() => administrator.Open(current.Subject, header.MediaId), cancel.Token);
+                    owned = (own.Key, DateTimeOffset.MaxValue, own.Author);
+                }
+                catch (UnauthorizedAccessException) { }
+            }
+            var (key, expires, author) = owned ?? await OpenMemberVideo(store, header.MediaId, cancel.Token, startSignal);
             EncryptedVideoReader reader;
-            try { reader = new EncryptedVideoReader(input, key, header.MediaId); }
+            try
+            {
+                cancel.Token.ThrowIfCancellationRequested();
+                reader = new EncryptedVideoReader(input, key, header.MediaId);
+            }
             finally { CryptographicOperations.ZeroMemory(key); }
+            offlinePlayback = true;
+            SourceLabel.Text = "加密视频";
+            VideoAuthorLabel.Text = $"加密者：{author}";
+            VideoAuthorLabel.ToolTip = VideoAuthorLabel.Text;
+            VideoAuthorLabel.Visibility = Visibility.Visible;
+            string playingStatus = $"正在离线播放 · 加密者：{author}";
             using (reader)
             using (var monitorCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token))
             {
-                var monitor = MonitorAsync(client, current, header.MediaId, license, cancel, monitorCancellation.Token);
+                var monitor = MonitorAsync(expires, cancel, monitorCancellation.Token);
                 try
                 {
-                    await PlayStreamAsync(reader, header.Format, cancel.Token);
+                    await PlayStreamAsync(reader, header.Format, entry, startSignal, playingStatus, cancel.Token);
                     Status.Text = "播放结束。";
                 }
                 finally
@@ -313,76 +558,88 @@ public partial class MainWindow : Window
                     if (stopped is not null) Status.Text = stopped;
                 }
             }
+            return !cancel.IsCancellationRequested;
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (Exception error) { Status.Text = error.Message; }
         finally
         {
+            if (automatic)
+            {
+                cancel.Cancel();
+                HideCountdown();
+            }
             ClearScreen();
-            if (fullscreen) ToggleFullscreen();
             controlsIdleTimer.Stop();
             playback = null;
             offlinePlayback = false;
             playbackCancellation = null;
             PauseButton.IsEnabled = StopButton.IsEnabled = Progress.IsEnabled = FullscreenButton.IsEnabled = false;
             PauseButton.Content = "暂停";
-            PauseButton.Tag = Asset("pause-disabled");
-            StopButton.Tag = Asset("stop-disabled");
             UpdateLayoutState();
             PublishProgress(0, 0);
         }
+        return false;
     }
 
-    private Task PlayStreamAsync(Stream stream, VideoFormat format, CancellationToken ct)
+    private Task PlayStreamAsync(Stream stream, VideoFormat format, PlaylistEntry entry,
+        Task startSignal, string playingStatus, CancellationToken ct)
     {
         var engine = new Playback(Speeds[Speed.SelectedIndex])
         {
             Looping = Loop.IsChecked == true,
             Volume = muted ? 0 : (float)(Volume.Value / 100)
         };
-        playback = engine;
-        UpdateLayoutState();
-        RevealPlaybackControls();
-        PauseButton.IsEnabled = FullscreenButton.IsEnabled = true;
-        PauseButton.Tag = Asset("pause");
-        return Task.Run(() => engine.Run(stream, format,
-            (frame, time, duration) => Dispatcher.Invoke(() => Draw(frame, time, duration), DispatcherPriority.Render, ct),
-            message => Dispatcher.Invoke(() => Status.Text = message, DispatcherPriority.Normal, ct), ct));
+        bool firstFrame = true;
+        void Render(VideoFrame frame, double time, double duration)
+        {
+            // Only the decoder thread waits. Playback starts its audio clock after this callback.
+            if (firstFrame)
+            {
+                if (!startSignal.IsCompleted)
+                    Dispatcher.Invoke(() => Status.Text = "下一节已就绪", DispatcherPriority.Normal, ct);
+                startSignal.WaitAsync(ct).GetAwaiter().GetResult();
+            }
+            Dispatcher.Invoke(() =>
+            {
+                ct.ThrowIfCancellationRequested();
+                if (firstFrame)
+                {
+                    if (nextDecision is not null)
+                    {
+                        SelectEntry(entry);
+                        HideCountdown();
+                    }
+                    playback = engine;
+                    Status.Text = playingStatus;
+                    UpdateLayoutState();
+                    RevealPlaybackControls();
+                    PauseButton.IsEnabled = FullscreenButton.IsEnabled = true;
+                    firstFrame = false;
+                }
+                Draw(frame, time, duration);
+            }, DispatcherPriority.Render, ct);
+        }
+        return Task.Run(() => engine.Run(stream, format, Render,
+            message => Dispatcher.Invoke(() =>
+            {
+                playingStatus = message;
+                Status.Text = message;
+            }, DispatcherPriority.Normal, ct), ct), ct);
     }
 
-    private async Task<string?> MonitorAsync(AuthorizationClient client, LoginResponse current, Guid media,
-        (GrantPayload Grant, bool Offline) lease, CancellationTokenSource playbackStop, CancellationToken ct)
+    private async Task<string?> MonitorAsync(DateTimeOffset expires, CancellationTokenSource playbackStop, CancellationToken ct)
     {
+        var start = DateTimeOffset.UtcNow;
+        var elapsed = Stopwatch.StartNew();
         try
         {
             while (true)
             {
                 VerifyPlaybackProtection();
-                var now = DateTimeOffset.UtcNow;
-                var expiry = lease.Offline ? lease.Grant.OfflineUntil : lease.Grant.RenewBy;
-                if (now >= expiry) throw new InvalidOperationException("播放许可证已到期，请联网重新打开视频。");
-                // Recheck the window and expiry once a second. Contact the authorization server every 30 seconds.
-                var retryAt = now.AddSeconds(lease.Offline ? 10 : 30);
-                do
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(1), ct);
-                    VerifyPlaybackProtection();
-                    now = DateTimeOffset.UtcNow;
-                } while (now < retryAt && now < expiry.AddSeconds(-12));
-
-                using var request = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                var remaining = expiry - now;
-                if (remaining <= TimeSpan.Zero) throw new InvalidOperationException("播放许可证已到期。");
-                if (!Protocol.IsPermanentOwnerGrant(lease.Grant) || !lease.Offline)
-                    request.CancelAfter(remaining);
-                bool wasOffline = lease.Offline;
-                lease = await client.GrantAsync(current, media, request.Token);
-                if (lease.Offline != wasOffline)
-                {
-                    offlinePlayback = lease.Offline;
-                    Status.Text = playback?.Paused == true ? "播放已暂停" : offlinePlayback ? "正在离线播放" : "正在播放";
-                    StatusIcon.Source = Asset(lease.Offline ? "offline" : "online");
-                }
+                if (DateTimeOffset.UtcNow >= expires || elapsed.Elapsed >= expires - start)
+                    throw new InvalidOperationException("离线授权已到期，请向管理员获取新的授权文件。");
+                await Task.Delay(TimeSpan.FromSeconds(1), ct);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
@@ -410,6 +667,8 @@ public partial class MainWindow : Window
             ClearScreen();
             surface = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
             Screen.Source = surface;
+            ResolutionLabel.Text = VideoResolution.Describe(frame.Width, frame.Height);
+            ResolutionLabel.Visibility = Visibility.Visible;
         }
         surface.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Pixels, frame.Width * 4, 0);
         if (!seeking) PublishProgress(position, duration);
@@ -468,7 +727,6 @@ public partial class MainWindow : Window
         if (playback is not { } engine) return;
         engine.Paused = !engine.Paused;
         PauseButton.Content = engine.Paused ? "继续" : "暂停";
-        PauseButton.Tag = Asset(engine.Paused ? "play" : "pause");
         Status.Text = engine.Paused ? "播放已暂停" : offlinePlayback ? "正在离线播放" : "正在播放";
         RevealPlaybackControls();
     }
@@ -484,16 +742,7 @@ public partial class MainWindow : Window
     private void PlayerCardSizeChanged(object sender, SizeChangedEventArgs e)
     {
         var card = (Border)sender;
-        card.Clip = new RectangleGeometry(new Rect(e.NewSize), 16, 16);
-    }
-
-    private static readonly Brush PlaybackOverlayBrush = MakePlaybackOverlayBrush();
-
-    private static Brush MakePlaybackOverlayBrush()
-    {
-        var brush = new LinearGradientBrush(Color.FromArgb(115, 14, 17, 25), Color.FromArgb(247, 14, 17, 25), 90);
-        brush.Freeze();
-        return brush;
+        card.Clip = new RectangleGeometry(new Rect(e.NewSize), 6, 6);
     }
 
     private void OnPlaybackPointerActivity(object sender, MouseEventArgs e) => RevealPlaybackControls();
@@ -589,24 +838,27 @@ public partial class MainWindow : Window
         bool isAdmin = session?.IsAdministrator == true;
         bool openingOrPlaying = playbackCancellation is not null;
         LoginPanel.Visibility = loggedIn ? Visibility.Collapsed : Visibility.Visible;
+        ShowLoginButton.Visibility = loggedIn ? Visibility.Collapsed : Visibility.Visible;
         LogoutButton.Visibility = RoleBadge.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
-        PlaybackControls.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
+        PlaybackControls.Visibility = playback is not null ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetRow(PlaybackControls, playback is null ? 1 : 0);
-        PlaybackControls.Background = playback is null ? (Brush)FindResource("SurfaceBrush") : PlaybackOverlayBrush;
-        RoleName.Text = isAdmin ? "管理员" : offlineLogin ? "离线成员" : "普通成员";
+        RoleName.Text = session?.IsProgrammer == true ? "程序员" : isAdmin ? "管理员" : "普通成员";
+        CreateAdministratorOption.Visibility = session?.IsProgrammer == true ? Visibility.Visible : Visibility.Collapsed;
+        ImportToolbarButton.Visibility = loggedIn && !fullscreen ? Visibility.Visible : Visibility.Collapsed;
+        PasswordToolbarButton.Visibility = loggedIn && !isAdmin && !fullscreen ? Visibility.Visible : Visibility.Collapsed;
         PlaylistActions.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
+        RecordButton.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
         UpdateSidePanels();
-        StatusIcon.Source = Asset(!loggedIn ? "info" : offlineLogin ? "offline" : "online");
+        StatusIcon.Source = Asset(loggedIn ? "offline" : "info");
         VideoPrompt.Visibility = openingOrPlaying ? Visibility.Collapsed : Visibility.Visible;
-        FileBadge.Visibility = openingOrPlaying ? Visibility.Visible : Visibility.Collapsed;
-        BackdropLayer.Visibility = openingOrPlaying ? Visibility.Collapsed : Visibility.Visible;
-        Backdrop.Source = Asset(!loggedIn ? "login-grid" : isAdmin ? "admin-grid" : "player-grid");
-        PromptIcon.Source = Asset(loggedIn ? "folder" : "locked");
-        PromptIcon.Width = PromptIcon.Height = loggedIn ? 34 : 48;
-        PromptTile.Width = PromptTile.Height = loggedIn ? 70 : 92;
-        PromptTile.BorderBrush = (Brush)FindResource(loggedIn ? "LineBrush" : "AccentBrush");
-        PromptTile.CornerRadius = new CornerRadius(loggedIn ? 20 : 24);
-        EmptyHint.Text = loggedIn ? "选择要播放的视频" : "登录后打开视频";
+        if (!openingOrPlaying)
+        {
+            FileNameLabel.Text = loggedIn ? "我的视频" : "加密视频播放器";
+            FileBadge.ToolTip = null;
+            SourceLabel.Text = loggedIn ? "本地播放   /   离线授权" : "离线播放";
+            VideoAuthorLabel.Visibility = ResolutionLabel.Visibility = Visibility.Collapsed;
+        }
+        EmptyHint.Text = loggedIn ? "选择要播放的视频" : "离线视频播放器";
         FormatHint.Text = loggedIn ? "支持 MP4、MKV 和 .svideo" : "支持本地 MP4、MKV 和加密 .svideo 文件";
         OpenButton.IsEnabled = loggedIn;
         // Keep the central action as the primary idle affordance.
@@ -619,7 +871,12 @@ public partial class MainWindow : Window
     {
         bool showAdmin = session?.IsAdministrator == true && !fullscreen;
         bool showPlaylist = session is not null && playlist.Count > 0 && !fullscreen;
-        SidePanels.Visibility = showAdmin || showPlaylist ? Visibility.Visible : Visibility.Collapsed;
+        bool showTools = showAdmin || showPlaylist;
+        if (SidePanels.IsVisible) toolsWidth = ToolsColumn.Width.Value;
+        SidePanels.Visibility = PanelSplitter.Visibility = showTools ? Visibility.Visible : Visibility.Collapsed;
+        ToolsColumn.MinWidth = showTools ? 310 : 0;
+        ToolsColumn.Width = showTools ? new GridLength(toolsWidth) : GridLength.Auto;
+        UpdateToolsLimit();
         AdminPanel.Visibility = showAdmin ? Visibility.Visible : Visibility.Collapsed;
         PlaylistPanel.Visibility = showPlaylist ? Visibility.Visible : Visibility.Collapsed;
         PlaylistRow.Height = showPlaylist ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
@@ -627,10 +884,36 @@ public partial class MainWindow : Window
         AdminPanel.Margin = new Thickness(0, showAdmin && showPlaylist ? 12 : 0, 0, 0);
     }
 
+    private void PanelResized(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e) =>
+        toolsWidth = ToolsColumn.Width.Value;
+
+    private void WorkspaceSizeChanged(object sender, SizeChangedEventArgs e) => UpdateToolsLimit();
+
+    private void UpdateToolsLimit() =>
+        ToolsColumn.MaxWidth = SidePanels.Visibility == Visibility.Visible
+            ? Math.Max(310, Workspace.ActualWidth - PanelSplitter.Width - 400)
+            : double.PositiveInfinity;
+
     private void OnPlaybackKey(object sender, KeyEventArgs e)
     {
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (LoginOverlay.Visibility == Visibility.Visible)
+        {
+            if (key == Key.Escape)
+            {
+                CloseLoginClick(sender, e);
+                e.Handled = true;
+            }
+            return;
+        }
         var modifiers = Keyboard.Modifiers;
+        if (nextDecision is not null && modifiers == ModifierKeys.None && key is Key.S or Key.Escape &&
+            Keyboard.FocusedElement is not (TextBox or PasswordBox))
+        {
+            StopClick(sender, e);
+            e.Handled = true;
+            return;
+        }
         if (modifiers == ModifierKeys.Control && key == Key.O && OpenButton.IsEnabled)
         {
             OpenClick(sender, e);
@@ -640,7 +923,8 @@ public partial class MainWindow : Window
 
         if (modifiers != ModifierKeys.None || playback is null || Speed.IsDropDownOpen ||
             Keyboard.FocusedElement is TextBox or PasswordBox) return;
-        if (PlaylistList.IsKeyboardFocusWithin && key is Key.Up or Key.Down or Key.Left or Key.Right or Key.Home) return;
+        if ((PlaylistList.IsKeyboardFocusWithin || PanelSplitter.IsKeyboardFocusWithin) &&
+            key is Key.Up or Key.Down or Key.Left or Key.Right or Key.Home) return;
         switch (key)
         {
             case Key.Space:
@@ -691,9 +975,22 @@ public partial class MainWindow : Window
     private async void EncryptClick(object sender, RoutedEventArgs e)
     {
         if (session?.IsAdministrator != true) return;
-        var source = new OpenFileDialog { Filter = "本地视频 (*.mp4;*.mkv)|*.mp4;*.mkv" };
+        var source = new OpenFileDialog
+        {
+            Title = "选择要加密的视频（可多选）",
+            Filter = "本地视频 (*.mp4;*.mkv)|*.mp4;*.mkv",
+            Multiselect = true
+        };
         if (source.ShowDialog(this) != true) return;
-        await EncryptVideoAsync(source.FileName);
+        if (source.FileNames.Length == 1)
+        {
+            await EncryptVideoAsync(source.FileName);
+            return;
+        }
+
+        string folder = outputFolder ?? DefaultOutputFolder();
+        await RunVideoBatchAsync(source.FileNames, "加密", folder,
+            (admin, path, ct) => EncryptFileAsync(admin, path, folder, ct));
     }
 
     private static string DefaultOutputFolder()
@@ -727,81 +1024,116 @@ public partial class MainWindow : Window
         UpdateOutputFolderLabel();
     }
 
-    private Task EncryptVideoAsync(string sourcePath) => RunAdminAsync(async (client, admin, ct) =>
+    private Task EncryptVideoAsync(string sourcePath) => RunAdminAsync(async (admin, ct) =>
     {
-            var folder = outputFolder ?? DefaultOutputFolder();
+        string destination = await EncryptFileAsync(admin, sourcePath, outputFolder ?? DefaultOutputFolder(), ct);
+        return $"加密文件已保存：{destination}";
+    });
+
+    private Task<string> EncryptFileAsync(Guid admin, string source, string folder, CancellationToken ct) =>
+        Task.Run(() =>
+        {
             Directory.CreateDirectory(folder);
-            var destination = Path.Combine(folder, Path.ChangeExtension(Path.GetFileName(sourcePath), ".svideo"));
-            if (File.Exists(destination))
-                throw new IOException($"输出文件已存在：{destination}。请选择其他输出文件夹，或移走同名文件。");
+            string destination = Path.Combine(folder, Path.ChangeExtension(Path.GetFileName(source), ".svideo"));
+            EnsureDestinationAvailable(destination);
 
             var id = Guid.NewGuid();
             var key = RandomNumberGenerator.GetBytes(32);
-            var staging = destination + "." + id.ToString("N") + ".partial";
+            string staging = destination + "." + id.ToString("N") + ".partial";
             try
             {
-                await Task.Run(() =>
+                using (var input = File.OpenRead(source))
+                using (var output = new FileStream(staging, FileMode.CreateNew))
                 {
-                    using var input = File.OpenRead(sourcePath);
-                    var format = LocalVideo.Detect(input, sourcePath);
-                    using var output = new FileStream(staging, FileMode.CreateNew);
+                    var format = LocalVideo.Detect(input, source);
                     EncryptedVideoWriter.Write(input, output, id, format, key, ct);
                     output.Flush(flushToDisk: true);
-                }, ct);
-                await client.ManageAsync(admin, AdminOperation.Register, id, ct, key: key);
+                }
                 ct.ThrowIfCancellationRequested();
-                File.Move(staging, destination);
-                return $"加密文件已保存：{destination}";
+                administrator.CommitVideo(admin, id, key, staging, destination);
+                return destination;
             }
             finally
             {
                 CryptographicOperations.ZeroMemory(key);
                 File.Delete(staging);
             }
-    });
+        }, ct);
 
     private async void ExportClick(object sender, RoutedEventArgs e)
     {
         if (session?.IsAdministrator != true) return;
-        var source = PickEncrypted();
-        if (source is null) return;
-        await RunAdminAsync(async (client, admin, ct) =>
+        var source = new OpenFileDialog
         {
-            using var input = File.OpenRead(source);
-            var header = VideoHeader.Read(input);
-            string extension = header.Format == VideoFormat.Mp4 ? ".mp4" : ".mkv";
-            var destination = new SaveFileDialog
+            Title = "选择要解密的视频（可多选）",
+            Filter = "加密视频 (*.svideo)|*.svideo",
+            Multiselect = true
+        };
+        if (source.ShowDialog(this) != true) return;
+        if (source.FileNames.Length == 1)
+        {
+            await RunAdminAsync(async (admin, ct) =>
+            {
+                string? destination = await ExportFileAsync(admin, source.FileName, null, ct);
+                return destination is null ? "已取消导出。" : $"明文视频已导出：{destination}";
+            });
+            return;
+        }
+
+        var folder = new OpenFolderDialog { Title = "选择解密视频保存文件夹" };
+        if (Directory.Exists(DefaultOutputFolder())) folder.InitialDirectory = DefaultOutputFolder();
+        if (folder.ShowDialog(this) != true) return;
+        await RunVideoBatchAsync(source.FileNames, "解密", folder.FolderName,
+            (admin, path, ct) => ExportFileAsync(admin, path, folder.FolderName, ct));
+    }
+
+    private async Task<string?> ExportFileAsync(Guid admin, string source, string? batchFolder, CancellationToken ct)
+    {
+        using var input = await Task.Run(() => File.OpenRead(source), ct);
+        ct.ThrowIfCancellationRequested();
+        var header = await Task.Run(() => VideoHeader.Read(input), ct);
+        ct.ThrowIfCancellationRequested();
+        string extension = header.Format == VideoFormat.Mp4 ? ".mp4" : ".mkv";
+        string destination;
+        if (batchFolder is null)
+        {
+            var picker = new SaveFileDialog
             {
                 Filter = $"明文视频 (*{extension})|*{extension}", DefaultExt = extension,
                 FileName = Path.GetFileNameWithoutExtension(source)
             };
-            if (destination.ShowDialog(this) != true) return "已取消导出。";
-            if (!Path.GetExtension(destination.FileName).Equals(extension, StringComparison.OrdinalIgnoreCase))
+            if (picker.ShowDialog(this) != true) return null;
+            destination = picker.FileName;
+            if (!Path.GetExtension(destination).Equals(extension, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException($"此视频应导出为 {extension}。");
-            var grant = await client.ManageAsync(admin, AdminOperation.Export, header.MediaId, ct) ??
-                throw new InvalidDataException("服务器没有返回导出许可。");
-            var key = client.OpenExportGrant(grant, admin, header.MediaId);
-            string staging = destination.FileName + "." + Guid.NewGuid().ToString("N") + ".partial";
+        }
+        else
+        {
+            destination = Path.Combine(batchFolder, Path.GetFileNameWithoutExtension(source) + extension);
+            EnsureDestinationAvailable(destination);
+        }
+
+        await Task.Run(() =>
+        {
+            string staging = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
             var buffer = new byte[VideoHeader.DefaultBlockSize];
+            var (key, _) = administrator.Open(admin, header.MediaId);
             try
             {
                 using var reader = new EncryptedVideoReader(input, key, header.MediaId);
-                await using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write,
-                    FileShare.None, bufferSize: 1, useAsync: true))
+                using (var output = new FileStream(staging, FileMode.CreateNew))
                 {
                     while (true)
                     {
                         ct.ThrowIfCancellationRequested();
                         int count = reader.Read(buffer);
                         if (count == 0) break;
-                        await output.WriteAsync(buffer.AsMemory(0, count), ct);
+                        output.Write(buffer, 0, count);
                     }
                     output.Flush(flushToDisk: true);
                 }
-                await client.ManageAsync(admin, AdminOperation.Export, header.MediaId, ct);
                 ct.ThrowIfCancellationRequested();
-                File.Move(staging, destination.FileName, overwrite: true);
-                return "明文视频已导出。";
+                File.Move(staging, destination, overwrite: batchFolder is null);
             }
             finally
             {
@@ -809,69 +1141,128 @@ public partial class MainWindow : Window
                 CryptographicOperations.ZeroMemory(buffer);
                 File.Delete(staging);
             }
-        });
+        }, ct);
+        return destination;
     }
 
-    private async void CreateMemberClick(object sender, RoutedEventArgs e)
+    private static void EnsureDestinationAvailable(string destination)
     {
-        string account = MemberAccount.Text.Trim();
-        string password = MemberPassword.Password;
-        if (account.Length == 0 || password.Length < Protocol.MinimumPasswordLength)
-        {
-            Status.Text = $"请输入成员账号和至少 {Protocol.MinimumPasswordLength} 个字符的初始密码。";
-            return;
-        }
-        if (!int.TryParse(MemberDays.Text, out int days) || days is < 1 or > 3650 ||
-            !int.TryParse(MemberDevices.Text, out int devices) || devices is < 1 or > 20)
-        {
-            Status.Text = "账号有效期须为 1–3650 天，设备上限须为 1–20 台。";
-            return;
-        }
-        bool allowOffline = MemberOffline.IsChecked == true;
-        MemberPassword.Clear();
-        await RunAdminAsync(async (client, admin, ct) =>
-        {
-            await client.ManageAsync(admin, AdminOperation.CreateMember, Guid.Empty, ct, account: account, password: password,
-                memberDays: days, maxDevices: devices, allowOffline: allowOffline);
-            return $"成员已创建，有效期 {days} 天，限 {devices} 台设备。";
-        });
+        if (File.Exists(destination))
+            throw new IOException($"输出文件已存在：{destination}。请选择其他输出文件夹，或移走同名文件。");
     }
 
-    private async void AssignClick(object sender, RoutedEventArgs e)
+    private Task RunVideoBatchAsync(string[] files, string action, string folder,
+        Func<Guid, string, CancellationToken, Task> process) => RunAdminAsync(async (admin, ct) =>
+    {
+        int successful = 0;
+        var failures = new List<string>();
+        for (int index = 0; index < files.Length; index++)
+        {
+            ct.ThrowIfCancellationRequested();
+            string path = files[index];
+            string name = Path.GetFileName(path);
+            Status.Text = $"正在{action} {index + 1}/{files.Length} · {name}";
+            try
+            {
+                await process(admin, path, ct);
+                successful++;
+            }
+            catch (Exception error) when (error is IOException or InvalidDataException or
+                UnauthorizedAccessException or CryptographicException or NotSupportedException)
+            {
+                failures.Add($"{name} · {error.Message}");
+            }
+        }
+
+        string summary = $"批量{action}完成，成功 {successful} 个，未完成 {failures.Count} 个。";
+        if (failures.Count != 0)
+            summary += Environment.NewLine + string.Join(Environment.NewLine, failures);
+        return summary + Environment.NewLine + $"输出文件夹：{folder}";
+    });
+
+    private async void IssueLicenseClick(object sender, RoutedEventArgs e)
     {
         if (session?.IsAdministrator != true) return;
-        string account = MemberAccount.Text.Trim();
-        if (account.Length == 0) { Status.Text = "请先输入要授权的成员账号。"; return; }
-        int? mediaDays = null;
-        if (!string.IsNullOrWhiteSpace(MediaDays.Text))
+        if (ManagedAccounts.SelectedItem is not OfflineAdministrator.ManagedAccount { IsAdministrator: false, Enabled: true } member)
         {
-            if (!int.TryParse(MediaDays.Text, out int days) || days is < 1 or > 3650)
-            {
-                Status.Text = "单个视频授权须为 1–3650 天，留空时随账号有效期。";
-                return;
-            }
-            mediaDays = days;
+            Status.Text = "请先选择一位已启用的普通成员。";
+            return;
         }
-        var path = PickEncrypted();
-        if (path is null) return;
-        await RunAdminAsync(async (client, admin, ct) =>
+        if (!int.TryParse(LicenseDays.Text, out int days) || days is < 1 or > 3650)
         {
-            using var input = File.OpenRead(path);
-            var header = VideoHeader.Read(input);
-            await client.ManageAsync(admin, AdminOperation.Assign, header.MediaId, ct, account: account, mediaDays: mediaDays);
-            return mediaDays is int days ? $"已授权该成员播放此视频，有效期 {days} 天。" : "已授权该成员播放此视频。";
+            Status.Text = "有效天数须为 1–3650 天。";
+            return;
+        }
+        var videos = new OpenFileDialog { Title = "选择要授权的视频（可多选）",
+            Filter = "加密视频 (*.svideo)|*.svideo", Multiselect = true };
+        if (videos.ShowDialog(this) != true) return;
+        var request = new OpenFileDialog { Title = "选择成员发来的设备申请", Filter = "设备申请 (*.svrequest)|*.svrequest" };
+        if (request.ShowDialog(this) != true) return;
+        var output = new SaveFileDialog { Filter = "离线授权 (*.svlicense)|*.svlicense",
+            DefaultExt = ".svlicense", FileName = "视频播放授权" };
+        if (output.ShowDialog(this) != true) return;
+        await RunAdminAsync((admin, ct) => Task.Run(() =>
+        {
+            if (!Path.GetExtension(output.FileName).Equals(".svlicense", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("授权文件的扩展名须为 .svlicense。");
+            var ids = new HashSet<Guid>();
+            foreach (string video in videos.FileNames)
+            {
+                ct.ThrowIfCancellationRequested();
+                using var input = File.OpenRead(video);
+                ids.Add(VideoHeader.Read(input).MediaId);
+            }
+            using var requestStream = File.OpenRead(request.FileName);
+            using var device = OfflineLicense.OpenDeviceRequest(requestStream);
+            var bytes = administrator.Issue(admin, member.Account, ids, days, issuer, device);
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                OfflineLicenseStore.WriteFile(output.FileName, bytes);
+                return $"已签发 {ids.Count} 部视频的授权，有效期 {days} 天：{output.FileName}";
+            }
+            finally { CryptographicOperations.ZeroMemory(bytes); }
+        }, ct));
+    }
+
+    private void RefreshManagedAccounts(Guid actor)
+    {
+        var selected = (ManagedAccounts.SelectedItem as OfflineAdministrator.ManagedAccount)?.Account;
+        var accounts = administrator.Accounts(actor);
+        ManagedAccounts.ItemsSource = accounts;
+        ManagedAccounts.SelectedItem = accounts.FirstOrDefault(account => account.Account == selected) ??
+            accounts.FirstOrDefault(account => !account.IsAdministrator && account.Enabled);
+    }
+
+    private async void CreateAccountClick(object sender, RoutedEventArgs e)
+    {
+        var password = NewPassword.Password;
+        NewPassword.Clear();
+        var account = NewAccount.Text;
+        var asAdmin = session?.IsProgrammer == true && CreateAdministratorOption.IsChecked == true;
+        await RunAdminAsync(async (actor, ct) =>
+        {
+            await Task.Run(() => administrator.Create(actor, account, password, asAdmin), ct);
+            RefreshManagedAccounts(actor);
+            NewAccount.Clear();
+            return asAdmin ? "管理员已创建。" : "普通成员已创建。";
         });
     }
 
-    private string? PickEncrypted()
+    private async void ToggleAccountClick(object sender, RoutedEventArgs e)
     {
-        var picker = new OpenFileDialog { Filter = "加密视频 (*.svideo)|*.svideo" };
-        return picker.ShowDialog(this) == true ? picker.FileName : null;
+        if (ManagedAccounts.SelectedItem is not OfflineAdministrator.ManagedAccount target) return;
+        await RunAdminAsync(async (actor, ct) =>
+        {
+            await Task.Run(() => administrator.SetEnabled(actor, target.Account, !target.Enabled), ct);
+            RefreshManagedAccounts(actor);
+            return target.Enabled ? "账号已停用，已发出的离线许可在到期前仍可用。" : "账号已启用。";
+        });
     }
 
-    private async Task RunAdminAsync(Func<AuthorizationClient, LoginResponse, CancellationToken, Task<string>> action)
+    private async Task RunAdminAsync(Func<Guid, CancellationToken, Task<string>> action)
     {
-        if (authorization is not { } client || session is not { IsAdministrator: true } admin ||
+        if (session is not { IsAdministrator: true } admin ||
             adminCancellation is not null) return;
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         adminCancellation = cancel;
@@ -879,36 +1270,10 @@ public partial class MainWindow : Window
         Status.Text = "正在处理…";
         try
         {
-            var message = await action(client, admin, cancel.Token);
+            var message = await action(admin.Subject, cancel.Token);
             if (!cancel.IsCancellationRequested) Status.Text = message;
         }
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
-        catch (System.Net.Http.HttpRequestException error) when (!cancel.IsCancellationRequested)
-        {
-            if (error is MediaOwnerException)
-            {
-                Status.Text = error.Message;
-                return;
-            }
-            switch (error.StatusCode)
-            {
-                case System.Net.HttpStatusCode.Forbidden:
-                case System.Net.HttpStatusCode.Unauthorized:
-                    if (session is not null) session = session with { IsAdministrator = false };
-                    UpdateLayoutState();
-                    Status.Text = "管理员会话或权限已失效，请重新登录。";
-                    break;
-                case System.Net.HttpStatusCode.Conflict:
-                    Status.Text = "账号或文件登记已存在。";
-                    break;
-                case System.Net.HttpStatusCode.NotFound:
-                    Status.Text = "找不到该视频或成员。";
-                    break;
-                default:
-                    Status.Text = "管理员操作失败，请检查网络连接及输入。";
-                    break;
-            }
-        }
         catch (Exception error)
         {
             if (!cancel.IsCancellationRequested) Status.Text = error.Message;
@@ -922,6 +1287,7 @@ public partial class MainWindow : Window
 
     private void LogoutClick(object sender, RoutedEventArgs e)
     {
+        recordingStop?.Cancel();
         playbackCancellation?.Cancel();
         ClearScreen();
         session = null;
@@ -930,17 +1296,14 @@ public partial class MainWindow : Window
         PlaylistList.ItemsSource = null;
         adminCancellation?.Cancel();
         AdminPanel.Visibility = Visibility.Collapsed;
-        MemberAccount.Clear();
-        MemberPassword.Clear();
-        MemberDays.Text = "365";
-        MemberDevices.Text = "1";
-        MemberOffline.IsChecked = true;
-        MediaDays.Clear();
+        ManagedAccounts.ItemsSource = null;
+        NewAccount.Clear();
+        NewPassword.Clear();
+        CreateAdministratorOption.IsChecked = false;
         OpenButton.IsEnabled = false;
         LogoutButton.Visibility = Visibility.Collapsed;
-        offlineLogin = false;
         UpdateLayoutState();
-        Password.Focus();
+        ShowLoginButton.Focus();
         Status.Text = "已退出登录。";
     }
 
@@ -949,6 +1312,5 @@ public partial class MainWindow : Window
         controlsIdleTimer.Stop();
         lifetime.Cancel();
         ClearScreen();
-        authorization?.Dispose();
     }
 }

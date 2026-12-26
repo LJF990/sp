@@ -25,7 +25,7 @@ try {
         Remove-Item -LiteralPath $file.FullName
     }
     $manifest = [ordered]@{}
-    foreach ($dll in $dlls) {
+    foreach ($dll in ($dlls + (Get-Item -LiteralPath (Join-Path $distribution.FullName 'bin/ffmpeg.exe')))) {
         Copy-Item -LiteralPath $dll.FullName -Destination $target -Force
         $manifest[$dll.Name] = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash
     }

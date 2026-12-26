@@ -3,7 +3,7 @@
   xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
   Title="" AutomationProperties.Name="加密视频播放器" Width="1120" Height="780" MinWidth="920" MinHeight="520"
   Icon="Assets/app-icon.ico"
-  WindowStartupLocation="CenterScreen" Background="#0E1119" Foreground="#F1F3FF"
+  WindowStartupLocation="CenterScreen" Background="White" Foreground="#18191C"
   FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="14"
   UseLayoutRounding="True" SnapsToDevicePixels="True"
   SourceInitialized="OnSourceInitialized" Closed="OnClosed" PreviewKeyDown="OnPlaybackKey"
@@ -11,94 +11,109 @@
   <Window.Resources>
     <ResourceDictionary Source="Theme.xaml" />
   </Window.Resources>
+  <Grid>
   <Grid x:Name="LayoutRoot" Margin="24,0" Background="{StaticResource CanvasBrush}">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
 
-    <DockPanel x:Name="Header" Height="72">
+    <DockPanel x:Name="Header" Height="86">
       <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-        <StackPanel x:Name="PlaylistActions" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,14,0">
-          <Button Content="添加视频" Click="OpenClick" Margin="0,0,6,0" />
-          <Button Content="加载文件夹" Click="LoadFolderClick" Margin="0,0,6,0" />
-          <Button Content="打开 ZIP" Click="OpenZipClick" />
-        </StackPanel>
-        <Border x:Name="ProtectionBadge" Background="#152A28" CornerRadius="15" Padding="10,6">
+        <Button x:Name="ImportToolbarButton" Content="导入授权" Click="ImportLicenseClick" Visibility="Collapsed" Margin="0,0,8,0" />
+        <Button x:Name="PasswordToolbarButton" Content="修改密码" Click="ChangePlaybackPasswordClick" Visibility="Collapsed" Margin="0,0,8,0" />
+        <Border x:Name="ProtectionBadge" Background="#EAF9F5" CornerRadius="15" Padding="10,6">
           <StackPanel Orientation="Horizontal">
             <Image Source="Assets/shield.png" Width="15" Height="15" Margin="0,0,6,0" />
             <TextBlock x:Name="Protection" FontSize="12" Foreground="{StaticResource SuccessBrush}" VerticalAlignment="Center" />
           </StackPanel>
         </Border>
-        <StackPanel x:Name="RoleBadge" Orientation="Horizontal" Visibility="Collapsed" Margin="20,0,20,0" VerticalAlignment="Center">
+        <StackPanel x:Name="RoleBadge" Orientation="Horizontal" Visibility="Collapsed" Margin="12,0,12,0" VerticalAlignment="Center">
           <Image Source="Assets/user.png" Width="16" Height="16" Margin="0,0,7,0" />
           <TextBlock x:Name="RoleName" Foreground="{StaticResource MutedBrush}" FontSize="13" />
         </StackPanel>
-        <Button x:Name="LogoutButton" Tag="Assets/logout.png" Content="退出登录" Click="LogoutClick" Visibility="Collapsed" />
+        <Button x:Name="ShowLoginButton" Content="登录" MinWidth="84" Margin="12,0,0,0"
+          Style="{StaticResource PrimaryButton}" Click="ShowLoginClick" />
+        <Button x:Name="LogoutButton" Content="退出登录" Click="LogoutClick" Visibility="Collapsed" />
       </StackPanel>
-      <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-        <Image Source="Assets/app-icon.png" Width="38" Height="38" RenderOptions.BitmapScalingMode="HighQuality" />
-        <TextBlock Text="加密视频播放器" FontSize="18" FontWeight="SemiBold" Margin="12,0,0,0" VerticalAlignment="Center" />
+      <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+        <TextBlock x:Name="FileNameLabel" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Text="加密视频播放器" FontSize="21" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+        <StackPanel x:Name="FileBadge" Orientation="Horizontal" Margin="0,7,0,0">
+          <TextBlock x:Name="SourceLabel" Text="离线播放" Foreground="{StaticResource MutedBrush}" FontSize="12" />
+          <TextBlock x:Name="ResolutionLabel" FontSize="12" Foreground="{StaticResource AccentBrush}" Margin="14,0,0,0" Visibility="Collapsed" />
+          <TextBlock x:Name="VideoAuthorLabel" MaxWidth="180" TextTrimming="CharacterEllipsis" Foreground="{StaticResource MutedBrush}"
+            FontSize="12" Margin="14,0,0,0" Visibility="Collapsed" />
+        </StackPanel>
       </StackPanel>
     </DockPanel>
 
-    <Grid Grid.Row="1">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-      <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="16" SizeChanged="PlayerCardSizeChanged">
+    <Grid x:Name="Workspace" Grid.Row="1" SizeChanged="WorkspaceSizeChanged">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition x:Name="ToolsColumn" Width="Auto" />
+      </Grid.ColumnDefinitions>
+      <Border Background="{StaticResource StageBrush}" CornerRadius="6" SizeChanged="PlayerCardSizeChanged">
         <Grid>
           <Grid.RowDefinitions><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-          <Border x:Name="VideoArea" Background="#0A0E18" ClipToBounds="True" MouseLeftButtonDown="VideoClick">
+          <Border x:Name="VideoArea" Background="{StaticResource StageBrush}" ClipToBounds="True" MouseLeftButtonDown="VideoClick">
             <Grid>
-              <Grid x:Name="BackdropLayer">
-                <Grid.Background>
-                  <RadialGradientBrush RadiusX=".5" RadiusY=".5">
-                    <GradientStop Offset="0" Color="#21254D" />
-                    <GradientStop Offset=".43" Color="#141B34" />
-                    <GradientStop Offset="1" Color="#0A0E18" />
-                  </RadialGradientBrush>
-                </Grid.Background>
-                <Image x:Name="Backdrop" Source="Assets/login-grid.png" Stretch="Fill" />
-              </Grid>
               <Image x:Name="Screen" Stretch="Uniform" RenderOptions.BitmapScalingMode="LowQuality" />
               <StackPanel x:Name="VideoPrompt" HorizontalAlignment="Center" VerticalAlignment="Center">
-                <Border x:Name="PromptTile" Width="92" Height="92" CornerRadius="24" Background="{StaticResource ControlBrush}"
-                  BorderBrush="{StaticResource AccentBrush}" BorderThickness="1" HorizontalAlignment="Center" Margin="0,0,0,22">
-                  <Image x:Name="PromptIcon" Source="Assets/locked.png" Width="48" Height="48" />
-                </Border>
-                <TextBlock x:Name="EmptyHint" Text="登录后打开视频" HorizontalAlignment="Center" FontSize="24" FontWeight="SemiBold" />
+                <Grid Width="106" Height="82" Margin="0,0,0,18" HorizontalAlignment="Center">
+                  <Border Background="#D2E8F8" CornerRadius="12" Width="86" Height="58" Margin="0,0,0,14">
+                    <Border.RenderTransform><RotateTransform Angle="-9" CenterX="43" CenterY="29" /></Border.RenderTransform>
+                  </Border>
+                  <Border Background="White" BorderBrush="#80B7D9" BorderThickness="2" CornerRadius="12"
+                    Width="88" Height="60" Margin="10,10,0,0">
+                    <Path Data="M 0,0 L 19,12 L 0,24 Z" Fill="{StaticResource AccentBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                  </Border>
+                </Grid>
+                <TextBlock x:Name="EmptyHint" Foreground="{StaticResource TextBrush}" Text="离线视频播放器" HorizontalAlignment="Center" FontSize="24" FontWeight="SemiBold" />
                 <TextBlock x:Name="FormatHint" Text="支持本地 MP4、MKV 和加密 .svideo 文件" Foreground="{StaticResource MutedBrush}"
                   HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap" Margin="16,10,16,0" />
                 <Button x:Name="PromptOpen" Content="打开视频" Style="{StaticResource PrimaryButton}" MinWidth="128"
                   HorizontalAlignment="Center" Margin="0,14,0,0" Visibility="Collapsed" Click="OpenClick" />
               </StackPanel>
-              <Border x:Name="FileBadge" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="18" Padding="12,8"
-                Background="#DD0E1119" CornerRadius="8" Visibility="Collapsed">
-                <StackPanel Orientation="Horizontal">
-                  <Image Source="Assets/file.png" Width="15" Height="15" Margin="0,0,7,0" />
-                  <TextBlock x:Name="FileNameLabel" MaxWidth="255" TextTrimming="CharacterEllipsis" FontSize="13" />
+              <StackPanel x:Name="NextPanel" Visibility="Collapsed" VerticalAlignment="Center" HorizontalAlignment="Center"
+                          MaxWidth="360" Margin="12" MouseLeftButtonDown="IgnoreNextPanelClick">
+                <TextBlock x:Name="CountdownLabel" FontSize="15" HorizontalAlignment="Center" Foreground="{StaticResource AccentBrush}"/>
+                <TextBlock x:Name="NextTitle" FontSize="20" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                           HorizontalAlignment="Center" Margin="0,10,0,20"/>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                  <Button Content="取消本次" Click="StopClick" Margin="0,0,10,0"/>
+                  <Button Content="立即播放" Style="{StaticResource PrimaryButton}" Click="PlayNextNow"/>
                 </StackPanel>
-              </Border>
+              </StackPanel>
             </Grid>
           </Border>
           <Border x:Name="PlaybackControls" Grid.Row="1" Visibility="Collapsed" VerticalAlignment="Bottom"
-            Background="{StaticResource SurfaceBrush}" Padding="15,11,15,15">
+            Background="#FAFFFFFF" Padding="16,8,16,6">
+          <Border.Resources>
+            <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+              <Setter Property="Background" Value="White" />
+              <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+              <Setter Property="Padding" Value="9,3" />
+              <Style.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{StaticResource AccentBrush}" /></Trigger></Style.Triggers>
+            </Style>
+          </Border.Resources>
           <StackPanel>
-            <Grid Margin="0,0,0,8">
+            <Grid Margin="0,0,0,3">
               <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-              <Slider x:Name="Progress" Minimum="0" Maximum="1" IsEnabled="False" Margin="0,0,14,0"
+              <Slider x:Name="Progress" Style="{StaticResource GlassTimeline}" Minimum="0" Maximum="1" IsEnabled="False" Margin="0,0,14,0"
                 IsMoveToPointEnabled="True" AutomationProperties.Name="播放进度"
                 PreviewMouseLeftButtonDown="SeekStart" PreviewMouseLeftButtonUp="SeekEnd" ValueChanged="SeekChanged" />
               <TextBlock x:Name="Time" Grid.Column="1" Text="00:00 / 00:00" FontFamily="Consolas" FontSize="13"
-                Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                Foreground="{StaticResource TextBrush}" VerticalAlignment="Center" />
             </Grid>
             <DockPanel LastChildFill="False">
-              <Button x:Name="OpenButton" DockPanel.Dock="Right" Tag="Assets/open.png" ToolTip="Ctrl+O" Content="打开视频"
+              <Button x:Name="OpenButton" DockPanel.Dock="Right" ToolTip="Ctrl+O" Content="打开视频"
                 Click="OpenClick" IsEnabled="False" Margin="8,0,0,4" />
               <WrapPanel>
-                <Button x:Name="PauseButton" Tag="Assets/pause-disabled.png" Content="暂停" ToolTip="空格 / K"
+                <Button x:Name="PauseButton" Content="暂停" ToolTip="空格 / K"
                   Click="PauseClick" IsEnabled="False" Margin="0,0,8,4" />
-                <Button x:Name="StopButton" Tag="Assets/stop-disabled.png" Content="停止" ToolTip="S"
+                <Button x:Name="StopButton" Content="停止" ToolTip="S"
                   Click="StopClick" IsEnabled="False" Margin="0,0,10,4" />
-                <CheckBox x:Name="Loop" Content="循环" VerticalAlignment="Center" Margin="0,0,12,4"
+                <CheckBox x:Name="Loop" Foreground="{StaticResource TextBrush}" Content="循环" VerticalAlignment="Center" Margin="0,0,12,4"
                   Checked="LoopChanged" Unchecked="LoopChanged" />
                 <ComboBox x:Name="Speed" Width="78" Height="38" Margin="0,0,8,4" AutomationProperties.Name="播放倍速"
                   ToolTip="播放倍速（[ / ] 调整，R 恢复）" SelectionChanged="SpeedChanged" />
@@ -114,36 +129,55 @@
         </Grid>
       </Border>
 
-      <Border x:Name="LoginPanel" Grid.Column="1" Width="398" Margin="18,0,0,0" CornerRadius="16" Padding="40,16"
+      <GridSplitter x:Name="PanelSplitter" Grid.Column="1" Width="18" HorizontalAlignment="Stretch"
+        ResizeDirection="Columns" ResizeBehavior="PreviousAndNext" Background="Transparent" Visibility="Collapsed"
+        ToolTip="拖动调整右侧栏宽度" AutomationProperties.Name="调整右侧栏宽度" DragCompleted="PanelResized">
+        <GridSplitter.Template>
+          <ControlTemplate TargetType="GridSplitter">
+            <Grid Background="Transparent">
+              <Border x:Name="Handle" Width="4" Height="56" CornerRadius="2" Background="{StaticResource LineBrush}" />
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Handle" Property="Background" Value="{StaticResource AccentBrush}" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Handle" Property="Background" Value="{StaticResource AccentBrush}" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </GridSplitter.Template>
+      </GridSplitter>
+      <Border x:Name="LoginPanel" Grid.Column="2" Width="398" Margin="18,0,0,0" CornerRadius="8" Padding="40,16"
         Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1">
         <ScrollViewer VerticalScrollBarVisibility="Auto" VerticalAlignment="Center">
           <StackPanel>
-            <TextBlock Text="登录播放器" FontSize="28" FontWeight="SemiBold" />
-            <TextBlock Text="使用分配给你的账号登录。" Foreground="{StaticResource MutedBrush}" Margin="0,6,0,36" />
-            <Label Content="账号" Target="{Binding ElementName=Account}" />
-            <TextBox x:Name="Account" MaxLength="100" Height="44" Margin="0,0,0,20" />
-            <Label Content="密码" Target="{Binding ElementName=Password}" />
-            <PasswordBox x:Name="Password" MaxLength="256" Height="44" Margin="0,0,0,22" />
-            <Button x:Name="LoginButton" Content="登录" Style="{StaticResource PrimaryButton}" Height="46"
-              IsDefault="True" Click="LoginClick" IsEnabled="False" />
+            <TextBlock Text="离线播放" FontSize="28" FontWeight="SemiBold" />
+            <Button x:Name="ImportButton" Content="导入离线授权" Style="{StaticResource PrimaryButton}" Click="ImportLicenseClick"
+              IsEnabled="False" Margin="0,14,0,8" />
+            <Button Content="导出设备申请" Click="ExportDeviceClick" Margin="0,0,0,8" />
+            <Button x:Name="GuestButton" Content="进入播放器" Click="GuestClick" IsEnabled="False" Margin="0,0,0,8" />
+            <Button Content="修改播放密码" Click="ChangePlaybackPasswordClick" />
           </StackPanel>
         </ScrollViewer>
       </Border>
 
-      <Grid x:Name="SidePanels" Grid.Column="1" Width="338" Margin="18,0,0,0" Visibility="Collapsed">
+      <Grid x:Name="SidePanels" Grid.Column="2" Visibility="Collapsed">
         <Grid.RowDefinitions>
           <RowDefinition x:Name="PlaylistRow" Height="0" />
           <RowDefinition x:Name="AdminRow" Height="*" />
         </Grid.RowDefinitions>
-        <Border x:Name="PlaylistPanel" Visibility="Collapsed" Padding="14" CornerRadius="16"
+        <Border x:Name="PlaylistPanel" Visibility="Collapsed" Padding="14" CornerRadius="8"
           Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1">
           <Grid>
             <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="*" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
             <DockPanel Margin="0,0,0,10">
-              <TextBlock x:Name="PlaylistCount" DockPanel.Dock="Right" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
-              <TextBlock Text="播放列表" FontSize="18" FontWeight="SemiBold" />
+              <ToggleButton x:Name="AutoNext" DockPanel.Dock="Right" Content="连续播放" IsChecked="True"
+                Style="{StaticResource JellySwitch}" Unchecked="AutoNextOff" ToolTip="本节播完 3 秒后播放下一节"/>
+              <TextBlock x:Name="PlaylistCount" DockPanel.Dock="Right" Margin="0,0,14,0" FontSize="12" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+              <TextBlock Text="视频选集" FontSize="16" FontWeight="SemiBold" />
             </DockPanel>
-            <ListBox x:Name="PlaylistList" Grid.Row="1" Background="{StaticResource InputBrush}"
+            <ListBox x:Name="PlaylistList" Grid.Row="1" Background="Transparent" BorderThickness="0"
               BorderBrush="{StaticResource LineBrush}" Padding="3" AutomationProperties.Name="播放列表"
               ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"
               ScrollViewer.CanContentScroll="True" VirtualizingPanel.VirtualizationMode="Recycling"
@@ -154,7 +188,7 @@
                   <Setter Property="Template">
                     <Setter.Value>
                       <ControlTemplate TargetType="ListBoxItem">
-                        <Border x:Name="Row" Background="Transparent" CornerRadius="7" Padding="8,6">
+                        <Border x:Name="Row" Background="Transparent" CornerRadius="7" Padding="10,9">
                           <ContentPresenter />
                         </Border>
                         <ControlTemplate.Triggers>
@@ -162,7 +196,7 @@
                             <Setter TargetName="Row" Property="Background" Value="{StaticResource ControlBrush}" />
                           </Trigger>
                           <Trigger Property="IsSelected" Value="True">
-                            <Setter TargetName="Row" Property="Background" Value="{StaticResource LineBrush}" />
+                            <Setter TargetName="Row" Property="Background" Value="White" />
                           </Trigger>
                         </ControlTemplate.Triggers>
                       </ControlTemplate>
@@ -173,18 +207,29 @@
               <ListBox.ItemTemplate>
                 <DataTemplate>
                   <StackPanel ToolTip="{Binding Location}">
-                    <TextBlock Text="{Binding FileName}" FontSize="13" />
+                    <TextBlock Text="{Binding FileName}" FontSize="14">
+                      <TextBlock.Style>
+                        <Style TargetType="TextBlock" >
+                          <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                              <Setter Property="Foreground" Value="{StaticResource AccentBrush}" />
+                              <Setter Property="FontWeight" Value="SemiBold" />
+                            </DataTrigger>
+                          </Style.Triggers>
+                        </Style>
+                      </TextBlock.Style>
+                    </TextBlock>
                     <TextBlock Text="{Binding Location}" FontSize="11" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
                   </StackPanel>
                 </DataTemplate>
               </ListBox.ItemTemplate>
             </ListBox>
-            <Button x:Name="PlaylistPlayButton" Grid.Row="2" Content="播放所选视频" Click="PlaylistPlayClick"
+            <Button x:Name="PlaylistPlayButton" Grid.Row="2" Content="▶   播放所选视频" Click="PlaylistPlayClick"
               Style="{StaticResource PrimaryButton}" IsEnabled="False" Margin="0,9,0,0" />
           </Grid>
         </Border>
         <Border x:Name="AdminPanel" Grid.Row="1" Visibility="Collapsed"
-        CornerRadius="16" Padding="20,14" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1">
+        CornerRadius="8" Padding="20,14" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1">
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
           <StackPanel>
             <StackPanel Orientation="Horizontal">
@@ -196,8 +241,8 @@
             <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,10,0,10" />
             <TextBlock Text="视频文件" FontWeight="SemiBold" Margin="0,0,0,6" />
             <UniformGrid Columns="2" Margin="0,0,0,8">
-              <Button Content="加密视频" Tag="Assets/encrypt.png" Click="EncryptClick" Margin="0,0,4,0" />
-              <Button Content="解密并导出" Tag="Assets/export.png" Click="ExportClick" Margin="4,0,0,0" />
+              <Button Content="加密视频" Click="EncryptClick" ToolTip="支持 Ctrl 或 Shift 多选视频" Margin="0,0,4,0" />
+              <Button Content="解密并导出" Click="ExportClick" ToolTip="支持 Ctrl 或 Shift 多选加密视频" Margin="4,0,0,0" />
             </UniformGrid>
             <TextBlock Text="加密输出文件夹" FontSize="12" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,5" />
             <Grid Margin="0,0,0,6">
@@ -210,30 +255,20 @@
             </Grid>
             <TextBlock Text="加密文件沿用原名，扩展名为 .svideo。" FontSize="12" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
             <Border Height="1" Background="{StaticResource LineBrush}" Margin="0,10,0,10" />
-            <TextBlock Text="成员与授权" FontWeight="SemiBold" Margin="0,0,0,10" />
-            <Label Content="成员账号" Target="{Binding ElementName=MemberAccount}" />
-            <TextBox x:Name="MemberAccount" MaxLength="100" MinHeight="34" Margin="0,0,0,7" />
-            <Label Content="初始密码" Target="{Binding ElementName=MemberPassword}" />
-            <PasswordBox x:Name="MemberPassword" MaxLength="256" MinHeight="34" Margin="0,0,0,7" ToolTip="创建成员时填写，至少 3 个字符" />
-            <Grid Margin="0,0,0,10">
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="10" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-              <StackPanel>
-                <Label Content="账号有效期（天）" Target="{Binding ElementName=MemberDays}" />
-                <TextBox x:Name="MemberDays" MinHeight="34" Text="365" MaxLength="4" ToolTip="1–3650 天" />
-              </StackPanel>
-              <StackPanel Grid.Column="2">
-                <Label Content="设备上限" Target="{Binding ElementName=MemberDevices}" />
-                <TextBox x:Name="MemberDevices" MinHeight="34" Text="1" MaxLength="2" ToolTip="1–20 台" />
-              </StackPanel>
-            </Grid>
-            <CheckBox x:Name="MemberOffline" Content="允许加密视频离线播放" IsChecked="True" Margin="0,0,0,8" />
-            <Label Content="单个视频授权（天，可留空）" Target="{Binding ElementName=MediaDays}" />
-            <TextBox x:Name="MediaDays" MaxLength="4" MinHeight="34" Margin="0,0,0,8" ToolTip="留空时，授权随成员账号有效期" />
-            <Grid>
-              <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="8" /><ColumnDefinition Width="1.25*" /></Grid.ColumnDefinitions>
-              <Button Content="创建成员" Click="CreateMemberClick" />
-              <Button Grid.Column="2" Content="授权成员播放" Style="{StaticResource PrimaryButton}" Click="AssignClick" />
-            </Grid>
+            <TextBlock Text="离线授权" FontWeight="SemiBold" Margin="0,0,0,10" />
+            <Label Content="创建账号" Target="{Binding ElementName=NewAccount}" />
+            <TextBox x:Name="NewAccount" MaxLength="100" MinHeight="34" Margin="0,0,0,6" />
+            <Label Content="初始密码（至少 3 位）" Target="{Binding ElementName=NewPassword}" />
+            <PasswordBox x:Name="NewPassword" MaxLength="256" MinHeight="34" Margin="0,0,0,6" />
+            <CheckBox x:Name="CreateAdministratorOption" Content="创建为管理员" Visibility="Collapsed" Margin="0,0,0,6" />
+            <Button Content="创建人员" Click="CreateAccountClick" Margin="0,0,0,10" />
+            <Label Content="选择成员或管理员" Target="{Binding ElementName=ManagedAccounts}" />
+            <ComboBox x:Name="ManagedAccounts" MinHeight="38" DisplayMemberPath="Label" Margin="0,0,0,6" />
+            <Button Content="停用 / 启用所选账号" Click="ToggleAccountClick" Margin="0,0,0,8" />
+            <Label Content="有效天数（1–3650）" Target="{Binding ElementName=LicenseDays}" />
+            <TextBox x:Name="LicenseDays" MaxLength="4" MinHeight="34" Text="30" Margin="0,0,0,8" />
+            <Button Content="签发授权文件" Style="{StaticResource PrimaryButton}" Click="IssueLicenseClick" />
+            <TextBlock Text="可选多部视频，有效期从签发时开始。" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,8,0,0" />
 
           </StackPanel>
         </ScrollViewer>
@@ -241,10 +276,69 @@
       </Grid>
     </Grid>
 
-    <DockPanel x:Name="Footer" Grid.Row="2" MinHeight="42" VerticalAlignment="Center">
+    <DockPanel x:Name="Footer" Grid.Row="2" MinHeight="62" VerticalAlignment="Center">
+        <StackPanel x:Name="PlaylistActions" DockPanel.Dock="Left" VerticalAlignment="Center" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,14,0">
+          <Button Content="＋ 添加视频" Style="{StaticResource PrimaryButton}" Click="OpenClick" Margin="0,0,6,0" />
+          <Button Content="加载文件夹" Click="LoadFolderClick" Margin="0,0,6,0" />
+          <Button Content="打开 ZIP" Click="OpenZipClick" />
+        </StackPanel>
+      <Button x:Name="RecordButton" VerticalAlignment="Center" DockPanel.Dock="Right" Content="●  录制屏幕" Foreground="#AB184D" BorderBrush="#F7B9D0"
+        Visibility="Collapsed" MinHeight="38" Padding="16,3" Margin="12,6,0,6" Click="RecordClick" />
       <Image x:Name="StatusIcon" Source="Assets/info.png" Width="15" Height="15" Margin="0,0,8,0" />
-      <TextBlock x:Name="Status" Text="等待登录" Foreground="{StaticResource MutedBrush}" FontSize="12"
+      <TextBlock x:Name="Status" Text="等待导入授权" Foreground="{StaticResource MutedBrush}" FontSize="12"
         VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
     </DockPanel>
+  </Grid>
+  <Grid x:Name="LoginOverlay" Visibility="Collapsed" Background="#750D2337" KeyboardNavigation.TabNavigation="Cycle">
+    <Border Background="White" Width="392" CornerRadius="16" VerticalAlignment="Center" Padding="28,22,28,28" Margin="12">
+      <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel>
+          <DockPanel Margin="0,0,0,18">
+            <Button DockPanel.Dock="Right" Content="×" FontSize="21" Width="34" MinHeight="34" Padding="0"
+                    AutomationProperties.Name="关闭登录" ToolTip="关闭 (Esc)" Click="CloseLoginClick"/>
+            <TextBlock Text="管理员登录" FontSize="21" FontWeight="SemiBold" VerticalAlignment="Center"/>
+          </DockPanel>
+          <Label Content="账号" Target="{Binding ElementName=Account}" />
+          <TextBox x:Name="Account" MaxLength="100" Height="42" Margin="0,0,0,14" />
+          <Label Content="密码" Target="{Binding ElementName=Password}" />
+          <Grid Height="42">
+            <PasswordBox x:Name="Password" MaxLength="256" Padding="12,0,44,0" />
+            <TextBox x:Name="VisiblePassword" MaxLength="256" IsUndoEnabled="False" Visibility="Collapsed"
+                     Padding="12,0,44,0" AutomationProperties.Name="密码" />
+            <ToggleButton x:Name="PasswordEye" HorizontalAlignment="Right" Width="36" Margin="0,4,4,4"
+                          AutomationProperties.Name="显示密码" ToolTip="显示密码" Click="TogglePasswordClick">
+              <ToggleButton.Template>
+                <ControlTemplate TargetType="ToggleButton">
+                  <Border x:Name="EyeBackground" Background="Transparent" CornerRadius="5">
+                    <Grid Width="20" Height="20">
+                      <Path Stroke="{StaticResource MutedBrush}" StrokeThickness="1.5" StrokeLineJoin="Round"
+                            Data="M 1.5,10 Q 10,-1 18.5,10 Q 10,21 1.5,10 Z M 12.5,10 A 2.5,2.5 0 1 1 7.5,10 A 2.5,2.5 0 1 1 12.5,10" />
+                      <Path x:Name="EyeSlash" Stroke="{StaticResource MutedBrush}" StrokeThickness="1.5"
+                            StrokeStartLineCap="Round" StrokeEndLineCap="Round" Data="M 3,3 L 17,17"
+                            Visibility="Collapsed" />
+                    </Grid>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True">
+                      <Setter TargetName="EyeBackground" Property="Background" Value="{StaticResource ControlBrush}" />
+                    </Trigger>
+                    <Trigger Property="IsKeyboardFocused" Value="True">
+                      <Setter TargetName="EyeBackground" Property="Background" Value="{StaticResource ControlBrush}" />
+                    </Trigger>
+                    <Trigger Property="IsChecked" Value="True">
+                      <Setter TargetName="EyeSlash" Property="Visibility" Value="Visible" />
+                    </Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </ToggleButton.Template>
+            </ToggleButton>
+          </Grid>
+          <TextBlock x:Name="LoginMessage" Foreground="#A11A40" TextWrapping="Wrap" Margin="0,8,0,8"/>
+          <Button x:Name="LoginButton" Content="管理登录" Height="44" Style="{StaticResource PrimaryButton}"
+                  IsDefault="True" Click="LoginClick" IsEnabled="False" />
+        </StackPanel>
+      </ScrollViewer>
+    </Border>
+  </Grid>
   </Grid>
 </Window>
