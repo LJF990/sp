@@ -10,6 +10,7 @@
   <SolidColorBrush x:Key="AccentBrush" Color="#006BA6" />
   <SolidColorBrush x:Key="AccentInkBrush" Color="#FFFFFF" />
   <SolidColorBrush x:Key="SuccessBrush" Color="#086A55" />
+  <Thickness x:Key="ButtonVisualInset">0</Thickness>
 
   <SolidColorBrush x:Key="StageBrush" Color="#F1F7FC" />
   <Style TargetType="Label">
@@ -29,15 +30,17 @@
       <Setter.Value>
         <ControlTemplate TargetType="Button">
           <Grid Background="Transparent">
-            <Border x:Name="Base" Margin="0,3,0,0" Background="#B1C4D5" CornerRadius="8" />
-            <Border x:Name="Chrome" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-              BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Margin="0,0,0,3" Padding="{TemplateBinding Padding}">
-              <Border.RenderTransform><TranslateTransform /></Border.RenderTransform>
-            <StackPanel Orientation="Horizontal" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center">
-              <Image x:Name="Icon" Source="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Width="16" Height="16" Margin="0,0,8,0" />
-              <ContentPresenter TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True" VerticalAlignment="Center" />
-            </StackPanel>
-            </Border>
+            <Grid Margin="{DynamicResource ButtonVisualInset}">
+              <Border x:Name="Base" Margin="0,3,0,0" Background="#B1C4D5" CornerRadius="8" />
+              <Border x:Name="Chrome" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Margin="0,0,0,3" Padding="{TemplateBinding Padding}">
+                <Border.RenderTransform><TranslateTransform /></Border.RenderTransform>
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center">
+                  <Image x:Name="Icon" Source="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Width="16" Height="16" Margin="0,0,8,0" />
+                  <ContentPresenter TextElement.Foreground="{TemplateBinding Foreground}" RecognizesAccessKey="True" VerticalAlignment="Center" />
+                </StackPanel>
+              </Border>
+            </Grid>
           </Grid>
           <ControlTemplate.Triggers>
             <Trigger Property="Background" Value="{StaticResource AccentBrush}">
@@ -364,7 +367,11 @@
                 </ControlTemplate>
               </ToggleButton.Template>
             </ToggleButton>
-            <ContentPresenter Margin="9,0,21,0" Content="{TemplateBinding SelectionBoxItem}" VerticalAlignment="Center" IsHitTestVisible="False" />
+            <ContentPresenter x:Name="SelectedItemPresenter" Margin="9,0,21,0" Content="{TemplateBinding SelectionBoxItem}"
+              ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+              ContentTemplateSelector="{TemplateBinding ItemTemplateSelector}"
+              ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}"
+              VerticalAlignment="Center" IsHitTestVisible="False" />
             <Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False">
               <Border Margin="0,4,0,0" Padding="4" MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}"
                 CornerRadius="6" Background="{StaticResource InputBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1">

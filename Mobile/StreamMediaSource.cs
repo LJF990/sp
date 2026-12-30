@@ -1,5 +1,4 @@
 using Android.Media;
-using OperationCanceledException = System.OperationCanceledException;
 using Stream = System.IO.Stream;
 using Android.OS;
 using Microsoft.Win32.SafeHandles;
@@ -28,34 +27,40 @@ internal sealed class DocumentFile : IDisposable
 
     public void Dispose()
     {
-        Stream.Dispose();
-        descriptor.Dispose();
+        try { Stream.Dispose(); }
+        finally { descriptor.Dispose(); }
     }
 }
 
-internal sealed class StreamMediaSource(Stream input, DocumentFile file) : MediaDataSource
+internal sealed class StreamMediaSource(Stream input, DocumentFile file, CancellationToken token) : MediaDataSource
 {
     private readonly object gate = new();
+    private readonly long length = input.Length;
     private bool closed;
+    private string? failure;
 
-    public override long Size => input.Length;
+    public string? Failure => Volatile.Read(ref failure);
+    public override long Size => length;
 
     public override int ReadAt(long position, byte[]? buffer, int offset, int size)
     {
-        if (buffer is null) return -1;
         lock (gate)
         {
-            if (closed) return -1;
+            if (closed || token.IsCancellationRequested) return -1;
+            if (size == 0) return 0;
+            if (buffer is null || position < 0 || offset < 0 || size < 0 || offset > buffer.Length - size ||
+                position >= length) return -1;
             try
             {
                 input.Position = position;
                 int read = input.Read(buffer, offset, size);
-                return read == 0 && size > 0 ? -1 : read;
+                return read == 0 ? -1 : read;
             }
-            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
-                or OperationCanceledException or System.Security.Cryptography.CryptographicException)
+            catch (Exception error)
             {
-                throw new Java.IO.IOException(error.Message);
+                // A managed exception must never escape Android's native decoder callback.
+                if (!token.IsCancellationRequested) Volatile.Write(ref failure, error.Message);
+                return -1;
             }
         }
     }
@@ -66,8 +71,13 @@ internal sealed class StreamMediaSource(Stream input, DocumentFile file) : Media
         {
             if (closed) return;
             closed = true;
-            try { input.Dispose(); }
-            finally { file.Dispose(); }
+            try { if (!ReferenceEquals(input, file.Stream)) input.Dispose(); }
+            catch (Exception error) { Android.Util.Log.Warn("SecureVideo", error.Message); }
+            finally
+            {
+                try { file.Dispose(); }
+                catch (Exception error) { Android.Util.Log.Warn("SecureVideo", error.Message); }
+            }
         }
     }
 }

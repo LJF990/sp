@@ -9,7 +9,9 @@ internal sealed record User(Guid Id, byte[] Salt, byte[] PasswordHash, DateTimeO
     bool IsProgrammer = false, Guid? CreatedBy = null);
 internal sealed record VaultData(byte[] SigningKey, Dictionary<string, User> Users, Dictionary<Guid, byte[]> Media)
 {
+    public Dictionary<Guid, byte[]> Libraries { get; init; } = [];
     public Dictionary<Guid, Guid> MediaOwners { get; init; } = [];
+    public Dictionary<Guid, string> IssuedMemberAccounts { get; init; } = [];
 }
 
 internal sealed class Vault
@@ -45,6 +47,7 @@ internal sealed class Vault
         finally
         {
             CryptographicOperations.ZeroMemory(state.SigningKey);
+            foreach (var root in state.Libraries.Values) CryptographicOperations.ZeroMemory(root);
             foreach (var key in state.Media.Values) CryptographicOperations.ZeroMemory(key);
         }
     }

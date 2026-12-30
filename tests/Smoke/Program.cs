@@ -230,7 +230,7 @@ try
 
     var launchDirectory = Path.Combine(work, "launcher-test");
     Directory.CreateDirectory(launchDirectory);
-    var playerOutput = Path.Combine(repo, "Player", "bin", "Release", "net8.0-windows");
+    var playerOutput = Path.Combine(repo, "Player", "bin", "Release", "net8.0-windows10.0.19041.0");
     foreach (var path in Directory.GetFiles(playerOutput))
         File.Copy(path, Path.Combine(launchDirectory, Path.GetFileName(path)));
     server = Process.Start(Info(serverExe, ["local-player", Path.Combine(launchDirectory, "Player.exe"), signConfig]));

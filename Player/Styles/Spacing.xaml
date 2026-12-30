@@ -1,0 +1,21 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Thickness x:Key="WorkspaceMargin">24,0</Thickness>
+  <Thickness x:Key="GrantTermOptionMargin">24,0</Thickness>
+  <Thickness x:Key="StackedPanelMargin">0,12,0,0</Thickness>
+  <Thickness x:Key="GapBelowSmall">0,0,0,6</Thickness>
+  <Thickness x:Key="GapBelowControl">0,0,0,8</Thickness>
+  <Thickness x:Key="GapBelowSection">0,0,0,10</Thickness>
+  <Thickness x:Key="GapBelowHeading">0,0,0,18</Thickness>
+  <Thickness x:Key="GapLeftControl">8,0,0,0</Thickness>
+  <Thickness x:Key="GapRightControl">0,0,8,0</Thickness>
+  <Thickness x:Key="GapAboveSmall">0,6,0,0</Thickness>
+  <Thickness x:Key="GapAboveControl">0,8,0,0</Thickness>
+  <Thickness x:Key="GapAboveForm">0,14,0,0</Thickness>
+  <Thickness x:Key="PlaybackControlMargin">0,0,8,4</Thickness>
+  <Thickness x:Key="DrawerPadding">26,24</Thickness>
+  <Thickness x:Key="LoginDialogMargin">12</Thickness>
+  <Thickness x:Key="LoginDialogPadding">28,24</Thickness>
+  <Thickness x:Key="PasswordInputPadding">12,0,44,0</Thickness>
+  <Thickness x:Key="PlaybackBarPadding">16,8,16,6</Thickness>
+</ResourceDictionary>

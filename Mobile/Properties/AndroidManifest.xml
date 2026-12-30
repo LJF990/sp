@@ -1,3 +1,3 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-  <application android:allowBackup="false" android:usesCleartextTraffic="false" />
+  <application android:icon="@mipmap/app_icon" android:hardwareAccelerated="true" android:allowBackup="false" android:usesCleartextTraffic="false" />
 </manifest>

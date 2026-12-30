@@ -12,12 +12,12 @@ internal sealed class PlaybackPasswordDialog : Window
 
     public string CurrentPassword => first.Password;
 
-    public PlaybackPasswordDialog(Window owner, OfflinePlaybackPassword? settings = null)
+    public PlaybackPasswordDialog(Window owner, OfflinePlaybackPassword? settings = null, bool memberAccount = false)
     {
         Owner = owner;
         bool change = settings is not null;
         bool configured = settings?.IsConfigured == true;
-        Title = change ? "修改本机播放密码" : "解锁加密视频";
+        Title = change ? "修改本机播放密码" : memberAccount ? "确认成员身份" : "解锁加密视频";
         ShowInTaskbar = false;
         ResizeMode = ResizeMode.NoResize;
         Width = 390;
@@ -42,12 +42,13 @@ internal sealed class PlaybackPasswordDialog : Window
         var hint = new TextBlock
         {
             Text = change ? "密码仅在本设备生效。设置后，播放已授权的加密视频时需要输入密码。"
-                : "请输入本机播放密码。",
+                : memberAccount ? "请输入当前成员账号的登录密码。" : "请输入本机播放密码。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 12)
         };
         panel.Children.Add(hint);
-        first = AddPassword(panel, configured ? "旧密码" : change ? "新密码（至少 3 位）" : "播放密码");
+        first = AddPassword(panel, configured ? "旧密码" : change ? "新密码（至少 3 位）" :
+            memberAccount ? "账号密码" : "播放密码");
         if (change)
         {
             if (configured) next = AddPassword(panel, "新密码（至少 3 位）");
@@ -59,7 +60,8 @@ internal sealed class PlaybackPasswordDialog : Window
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
         panel.Children.Add(buttons);
         var cancel = new Button { Content = "取消", IsCancel = true, Margin = new Thickness(0, 8, 8, 0) };
-        var submit = new Button { Content = change ? "保存" : "解锁", IsDefault = true, Margin = new Thickness(0, 8, 0, 0) };
+        var submit = new Button { Content = change ? "保存" : memberAccount ? "确认" : "解锁",
+            IsDefault = true, Margin = new Thickness(0, 8, 0, 0) };
         buttons.Children.Add(cancel);
         buttons.Children.Add(submit);
         submit.Click += async (_, _) =>

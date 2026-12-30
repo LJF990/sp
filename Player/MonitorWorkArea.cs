@@ -25,6 +25,27 @@ internal static partial class MonitorWorkArea
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetMonitorInfo(nint monitor, ref MonitorInformation information);
 
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetWindowRect(nint window, out Rectangle rectangle);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetWindowPos(nint window, nint insertAfter, int x, int y, int width, int height, uint flags);
+
+    public static void CenterWindow(nint window)
+    {
+        if (GetBounds(window, workArea: true) is not { } area || !GetWindowRect(window, out var rect))
+            return;
+
+        int width = rect.Right - rect.Left;
+        int height = rect.Bottom - rect.Top;
+        int x = area.X + Math.Max(0, area.Width - width) / 2;
+        int y = area.Y + Math.Max(0, area.Height - height) / 2;
+        const uint noSize = 0x0001, noZOrder = 0x0004, noActivate = 0x0010;
+        SetWindowPos(window, 0, x, y, 0, 0, noSize | noZOrder | noActivate);
+    }
+
     public static System.Windows.Int32Rect? GetBounds(nint window, bool workArea = false)
     {
         const uint nearestMonitor = 2;

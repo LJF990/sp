@@ -9,17 +9,37 @@ using static FFmpeg.AutoGen.ffmpeg;
 
 namespace SecureVideo.Player;
 
-internal sealed class VideoFrame(double time, int width, int height, byte[] pixels) : IDisposable
+internal sealed unsafe class VideoFrame(double time, int width, int height, byte[]? pixels) : IDisposable
 {
     public double Time { get; } = time;
     public int Width { get; } = width;
     public int Height { get; } = height;
-    public byte[] Pixels { get; } = pixels;
-    public void Dispose() => ArrayPool<byte>.Shared.Return(Pixels, clearArray: true);
+    public byte[] Pixels => pixels ?? throw new InvalidOperationException("GPU 画面没有 CPU 像素缓冲区。");
+    public AVFrame* TextureFrame { get; private set; }
+
+    public static VideoFrame Retain(AVFrame* source, double time)
+    {
+        var image = new VideoFrame(time, source->width, source->height, null);
+        image.TextureFrame = av_frame_clone(source);
+        if (image.TextureFrame == null) throw new OutOfMemoryException();
+        return image;
+    }
+
+    public void Dispose()
+    {
+        if (pixels != null) ArrayPool<byte>.Shared.Return(pixels, clearArray: true);
+        var frame = TextureFrame;
+        if (frame != null) av_frame_free(&frame);
+        TextureFrame = null;
+    }
 }
+
+internal sealed class GpuPlaybackException(string message, Exception? inner = null) : Exception(message, inner);
 
 internal sealed unsafe class Playback(double initialRate = 1)
 {
+    public bool UseGpu { get; init; }
+    public string? GpuFallback { get; private set; }
     private readonly object control = new();
     private double? requestedSeek;
     private volatile bool paused;
@@ -35,13 +55,40 @@ internal sealed unsafe class Playback(double initialRate = 1)
     public void Run(Stream reader, VideoFormat videoFormat, Action<VideoFrame, double, double> render,
         Action<string> report, CancellationToken ct)
     {
+        double position = 0;
+        if (UseGpu && reader.CanSeek)
+        {
+            long origin = reader.Position;
+            try
+            {
+                RunCore(reader, videoFormat, (image, time, duration) =>
+                {
+                    position = time;
+                    render(image, time, duration);
+                }, report, ct, true);
+                return;
+            }
+            catch (GpuPlaybackException error)
+            {
+                ct.ThrowIfCancellationRequested();
+                GpuFallback = error.Message;
+                reader.Position = origin;
+                lock (control) if (position > 0) requestedSeek ??= position;
+            }
+        }
+        RunCore(reader, videoFormat, render, report, ct, false);
+    }
+
+    private void RunCore(Stream reader, VideoFormat videoFormat, Action<VideoFrame, double, double> render,
+        Action<string> report, CancellationToken ct, bool useGpu)
+    {
         using var input = new FfmpegInput(reader, videoFormat, ct);
         var format = input.Format;
         int vi = av_find_best_stream(format, AVMediaType.AVMEDIA_TYPE_VIDEO, -1, -1, null, 0);
         input.Check(vi);
         int ai = av_find_best_stream(format, AVMediaType.AVMEDIA_TYPE_AUDIO, -1, vi, null, 0);
 
-        using var video = new Decoder(input, format->streams[vi]);
+        using var video = new Decoder(input, format->streams[vi], useGpu);
         using var audio = ai < 0 ? null : new Decoder(input, format->streams[ai]);
         using var scaler = new VideoScaler();
         using var sound = audio is null ? null : AudioOutput.TryOpen(report);
@@ -66,7 +113,15 @@ internal sealed unsafe class Playback(double initialRate = 1)
             double timestamp = video.Timestamp(decoded, start, lastVideo < 0 ? target : lastVideo + 1.0 / 30);
             lastVideo = timestamp;
             if (timestamp < target - 0.001 || (!paused && !preview && timestamp + 0.12 < Now())) return;
-            if (frames.Count < 12) frames.Enqueue(scaler.Convert(decoded, timestamp));
+            if (frames.Count >= 12) return;
+            if (decoded->format == (int)AVPixelFormat.AV_PIX_FMT_D3D11)
+            {
+                if (decoded->hw_frames_ctx == null || decoded->data[0] == null ||
+                    decoded->width <= 0 || decoded->height <= 0 || (long)decoded->width * decoded->height > 4096L * 2160)
+                    throw new GpuPlaybackException("显卡输出的画面无效");
+                frames.Enqueue(VideoFrame.Retain(decoded, timestamp));
+            }
+            else frames.Enqueue(scaler.Convert(decoded, timestamp));
         }
 
         void PlayAudio(AVFrame* decoded)
@@ -180,8 +235,48 @@ internal sealed unsafe class Decoder : IDisposable
     private readonly AVStream* stream;
     private AVCodecContext* context;
     private AVFrame* frame;
+    private static readonly AVCodecContext_get_format ChooseHardware = SelectFormat;
 
-    public Decoder(FfmpegInput input, AVStream* stream)
+    private static AVPixelFormat SelectFormat(AVCodecContext* codec, AVPixelFormat* choices)
+    {
+        for (var option = choices; *option != AVPixelFormat.AV_PIX_FMT_NONE; option++)
+            if (*option == AVPixelFormat.AV_PIX_FMT_D3D11) return *option;
+        // Let FFmpeg negotiate the software pixel format when the profile isn't supported.
+        return avcodec_default_get_format(codec, choices);
+    }
+
+    private void EnableHardware(AVCodec* codec)
+    {
+        for (int i = 0; ; i++)
+        {
+            var config = avcodec_get_hw_config(codec, i);
+            if (config == null) return;
+            if (config->device_type != AVHWDeviceType.AV_HWDEVICE_TYPE_D3D11VA ||
+                config->pix_fmt != AVPixelFormat.AV_PIX_FMT_D3D11 ||
+                (config->methods & (int)AvCodecHwConfigMethod.AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) == 0) continue;
+
+            AVBufferRef* device = null;
+            if (av_hwdevice_ctx_create(&device, config->device_type, null, null, 0) < 0) return;
+            context->hw_device_ctx = device;
+            context->get_format = ChooseHardware;
+            // Each queued frame retains one surface from the decoder's texture array.
+            context->extra_hw_frames = 12;
+            context->thread_count = 1;
+            return;
+        }
+    }
+
+    private void CheckCodec(int code)
+    {
+        if (code < 0 && context->hw_device_ctx != null)
+        {
+            input.Check(0);
+            throw new GpuPlaybackException($"显卡无法解码此视频（{code}）");
+        }
+        input.Check(code);
+    }
+
+    public Decoder(FfmpegInput input, AVStream* stream, bool useGpu = false)
     {
         this.input = input;
         this.stream = stream;
@@ -195,19 +290,20 @@ internal sealed unsafe class Decoder : IDisposable
             input.Check(avcodec_parameters_to_context(context, stream->codecpar));
             context->max_pixels = 4096L * 2160;
             context->thread_count = 4;
-            input.Check(avcodec_open2(context, codec, null));
+            if (useGpu) EnableHardware(codec);
+            CheckCodec(avcodec_open2(context, codec, null));
         }
         catch { Dispose(); throw; }
     }
 
     public void Decode(AVPacket* packet, FrameHandler callback)
     {
-        input.Check(avcodec_send_packet(context, packet));
+        CheckCodec(avcodec_send_packet(context, packet));
         while (true)
         {
             int code = avcodec_receive_frame(context, frame);
             if (code == AVERROR(EAGAIN) || code == AVERROR_EOF) return;
-            input.Check(code);
+            CheckCodec(code);
             try { callback(frame); }
             finally { av_frame_unref(frame); }
         }

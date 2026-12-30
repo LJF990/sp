@@ -7,7 +7,7 @@ try {
     $env:SVIDEO_VAULT = Join-Path $demo 'vault'
     $env:SVIDEO_ALLOW_LOCAL_HTTP = '1'
     $server = Join-Path $repo 'Server/bin/Release/net8.0-windows/Server.exe'
-    $player = Join-Path $repo 'Player/bin/Release/net8.0-windows/Player.exe'
+    $player = Join-Path $repo 'Player/bin/Release/net8.0-windows10.0.19041.0/Player.exe'
     if ($ServeOnly) {
         if (!(Test-Path -LiteralPath (Join-Path $env:SVIDEO_VAULT 'vault.dat'))) { throw 'Initialize the demo first.' }
         & $server serve

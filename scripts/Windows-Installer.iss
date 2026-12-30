@@ -1,10 +1,14 @@
 #define AppName "安全视频播放器"
 #define AppExe "Player.exe"
+#define AppIcon "secure-video-pixel-beads.ico"
+#ifndef PlayerPayload
+  #define PlayerPayload "..\artifacts\windows-installer-payload"
+#endif
 
 [Setup]
 AppId={{16F9E173-1D06-4A2C-B6EB-5E8A4A35D0B4}
 AppName={#AppName}
-AppVersion=1.1.8
+AppVersion=1.2.15
 DefaultDirName={code:PlayerDirectory}
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
@@ -25,14 +29,15 @@ SetupIconFile=..\Player\Assets\app-icon.ico
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayIcon={app}\{#AppExe}
+UninstallDisplayIcon={app}\{#AppIcon}
 
 [Files]
-Source: "..\artifacts\windows-installer-payload\*"; DestDir: "{app}"; Excludes: "Server.exe,Server.deps.json,Server.runtimeconfig.json,player.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\Player\Assets\app-icon.ico"; DestDir: "{app}"; DestName: "{#AppIcon}"; Flags: ignoreversion
+Source: "{#PlayerPayload}\*"; DestDir: "{app}"; Excludes: "Server.exe,Server.deps.json,Server.runtimeconfig.json,player.json"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppIcon}"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\{#AppIcon}"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "其他选项："

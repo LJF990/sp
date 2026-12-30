@@ -10,6 +10,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using System.Windows.Shell;
 using Microsoft.Win32;
 using SecureVideo.Server;
 
@@ -24,6 +25,45 @@ public partial class MainWindow : Window
     private readonly string issuer = ReadIssuer();
     private OfflineLicenseStore? licenses;
     private PlayerSession? session;
+    private OfflineMember? member;
+    private OfflineAdministrator.LocalLogin? localMember;
+    private readonly DispatcherTimer memberTimer = new() { Interval = TimeSpan.FromSeconds(15) };
+
+    private void StartMember(OfflineMember loggedIn)
+    {
+        member = loggedIn;
+        session = new(Guid.Empty, false);
+        memberTimer.Start();
+        UpdateLayoutState();
+        Status.Text = $"{member.Name} 已离线登录 · {member.Remaining}";
+    }
+
+    private void CheckMember(object? sender, EventArgs e)
+    {
+        if (member == null && localMember == null) return;
+        try
+        {
+            if (member is { } account)
+            {
+                account.CheckDate();
+                RoleName.Text = account.Remaining;
+            }
+            if (localMember is { } local)
+                administrator.CheckLocalMember(local);
+        }
+        catch (Exception error)
+        {
+            if (GrantOverlay.IsVisible && GrantOptions.Visibility == Visibility.Collapsed)
+            {
+                GeneratedAccount.Clear();
+                GrantAccountResult.Visibility = Visibility.Collapsed;
+                GrantFeedback.Text = error.Message;
+            }
+            LogoutClick(this, new RoutedEventArgs());
+            Status.Text = error.Message;
+        }
+    }
+
     private CancellationTokenSource? playbackCancellation;
     private Task? activePlayback;
     private int playbackRequest;
@@ -32,12 +72,14 @@ public partial class MainWindow : Window
     private Playback? playback;
     private CancellationTokenSource? adminCancellation;
     private WriteableBitmap? surface;
+    private GpuVideoSurface? gpuSurface;
     private nint window;
     private bool protectedWindow;
     private bool seeking;
     private bool updating;
     private bool ffmpegLoaded;
     private double toolsWidth = 338;
+    private bool sidePanelCollapsed;
 
     private static readonly double[] Speeds = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
     private bool muted;
@@ -46,15 +88,18 @@ public partial class MainWindow : Window
     private string? outputFolder;
     private WindowState previousWindowState;
     private WindowStyle previousWindowStyle;
+    private WindowChrome? previousWindowChrome;
     private ResizeMode previousResizeMode;
 
     public MainWindow()
     {
         InitializeComponent();
+        Loaded += CenterInitialWindow;
         foreach (double speed in Speeds)
             Speed.Items.Add(speed.ToString("0.##", CultureInfo.InvariantCulture) + "×");
         Speed.SelectedIndex = Array.IndexOf(Speeds, 1);
         UpdateOutputFolderLabel();
+        memberTimer.Tick += CheckMember;
         controlsIdleTimer.Tick += OnPlaybackControlsIdle;
     }
 
@@ -77,6 +122,12 @@ public partial class MainWindow : Window
                 "SecureVideo", "OfflineLicenses"), issuer, OpenOfflineDevice);
             LoginButton.IsEnabled = true;
             ImportButton.IsEnabled = GuestButton.IsEnabled = true;
+            if (licenses.RestoreLast() is not null)
+            {
+                session = new(Guid.Empty, false);
+                UpdateLayoutState();
+                Status.Text = "";
+            }
         }
         catch (Exception error) { Status.Text = error.Message; }
     }
@@ -91,6 +142,16 @@ public partial class MainWindow : Window
         MinHeight = Math.Min(MinHeight, height);
         Width = Math.Clamp(width * 0.85, MinWidth, width);
         Height = Math.Clamp(height * 0.85, MinHeight, height);
+    }
+
+    private void CenterInitialWindow(object sender, RoutedEventArgs e)
+    {
+        Loaded -= CenterInitialWindow;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            if (IsVisible && WindowState == WindowState.Normal)
+                MonitorWorkArea.CenterWindow(window);
+        });
     }
 
     private static RSA OpenOfflineDevice()
@@ -135,11 +196,13 @@ public partial class MainWindow : Window
         if (picker.ShowDialog(this) != true) return;
         try
         {
+            if (!Path.GetExtension(picker.FileName).Equals(".svlicense", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("请选择 .svlicense 授权文件，原有授权保持不变。");
             using var file = File.OpenRead(picker.FileName);
             var permission = licenses.Import(file);
             session ??= new(Guid.Empty, false);
             UpdateLayoutState();
-            Status.Text = $"已导入 {permission.Videos.Count} 部视频的授权，有效至 {permission.Expires.ToLocalTime():yyyy-MM-dd HH:mm}。";
+            Status.Text = $"已导入 {permission.Videos.Count} 部视频的授权，{OfflineTerm.Describe(permission.Expires)}。";
         }
         catch (Exception error) { Status.Text = error.Message; }
     }
@@ -165,7 +228,19 @@ public partial class MainWindow : Window
     private async Task<(byte[] Key, DateTimeOffset Expires, string Author)> OpenMemberVideo(
         OfflineLicenseStore store, Guid video, CancellationToken token, Task startSignal)
     {
-        try { return await Task.Run(() => store.Open(video), token); }
+        var account = member;
+        var local = localMember;
+        (byte[] Key, DateTimeOffset Expires, string Author) Open(string? password)
+        {
+            if (local == null) return store.Open(video, password, account);
+            store.PlaybackPassword.Verify(password);
+            var expires = administrator.CheckLocalMember(local);
+            var access = administrator.OpenLocalMember(local, video) ??
+                (account != null ? store.Open(video, password, account) : store.OpenForLocalMember(video, local.Name, password));
+            if (account != null && account.Expires < expires) expires = account.Expires;
+            return (access.Key, access.Expires < expires ? access.Expires : expires, access.Author);
+        }
+        try { return await Task.Run(() => Open(null), token); }
         catch (PlaybackPasswordRequiredException)
         {
             token.ThrowIfCancellationRequested();
@@ -177,7 +252,7 @@ public partial class MainWindow : Window
                 if (dialog.ShowDialog() != true) throw new OperationCanceledException("已取消解锁。");
                 token.ThrowIfCancellationRequested();
                 string password = dialog.CurrentPassword;
-                return await Task.Run(() => store.Open(video, password), token);
+                return await Task.Run(() => Open(password), token);
             }
             finally { dialog.Clear(); }
         }
@@ -187,23 +262,103 @@ public partial class MainWindow : Window
 
     private void ShowLoginClick(object sender, RoutedEventArgs e)
     {
-        if (session is not null) return;
+        if (session?.IsAdministrator == true || member != null || localMember != null ||
+            playbackCancellation != null || recordingActive) return;
+        RememberAccount.IsChecked = true;
         LoginOverlay.Visibility = Visibility.Visible;
         LoginOverlay.UpdateLayout();
         LayoutRoot.IsEnabled = false;
-        LoginMessage.Text = licenses is null ? Status.Text : "";
-        if (Account.Text.Length == 0) Account.Focus();
+        try { LoadLoginAccounts(); }
+        catch (Exception error)
+        {
+            ShowLoginAccounts([], manualEntry: true);
+            LoginMessage.Text = "无法读取账号记录。" + error.Message;
+        }
+        if (Account.IsVisible) Account.Focus();
         else Password.Focus();
+    }
+
+    private void LoadLoginAccounts(bool manualEntry = false)
+    {
+        var choices = licenses?.Accounts.GetRememberedAccounts()
+            .DistinctBy(account => Protocol.Account(account.Name)).ToList() ?? [];
+        ShowLoginAccounts(choices, manualEntry);
+    }
+
+    private void ShowLoginAccounts(List<RememberedAccount> choices, bool manualEntry)
+    {
+        choices.Add(new("使用其他账号", ""));
+        SavedAccounts.ItemsSource = choices;
+        SavedAccounts.SelectedIndex = manualEntry ? choices.Count - 1 : 0;
+        SavedAccountRow.Visibility = choices.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ForgetAccountClick(object sender, RoutedEventArgs e)
+    {
+        if (licenses is null || SavedAccounts.SelectedItem is not RememberedAccount { Account.Length: > 0 } selected) return;
+        try
+        {
+            licenses.Accounts.HideRememberedAccount(selected.Name);
+            LoadLoginAccounts(manualEntry: true);
+            RememberAccount.IsChecked = false;
+            LoginMessage.Text = "已移除下拉记录，可以手动输入账号和密码。";
+            Account.Focus();
+        }
+        catch (Exception error) { LoginMessage.Text = error.Message; }
+    }
+
+    private void SavedAccountChanged(object sender, SelectionChangedEventArgs e)
+    {
+        var selection = SavedAccounts.SelectedItem as RememberedAccount;
+        var enteringAccount = string.IsNullOrEmpty(selection?.Account);
+        Account.Visibility = NewAccountHint.Visibility =
+            enteringAccount ? Visibility.Visible : Visibility.Collapsed;
+        ForgetAccountButton.IsEnabled = !enteringAccount;
+        RememberAccount.IsChecked = true;
+        Account.Clear();
+        ClearLoginPassword();
+        LoginMessage.Text = "";
+    }
+
+    private void ImportAccountTextClick(object sender, RoutedEventArgs e)
+    {
+        if (!LoginOverlay.IsVisible || !LoginButton.IsEnabled) return;
+        var picker = new OpenFileDialog { Title = "导入离线账号", Filter = "账号文本 (*.txt)|*.txt" };
+        if (picker.ShowDialog(this) != true) return;
+        try
+        {
+            if (!Path.GetExtension(picker.FileName).Equals(".txt", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("请选择电脑导出的账号 TXT 文件。");
+            using var input = File.OpenRead(picker.FileName);
+            FillLoginFromText(input);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            LoginMessage.Text = error.Message;
+        }
+    }
+
+    private void FillLoginFromText(Stream input)
+    {
+        string code = OfflineAccountStore.ReadTextCode(input);
+        SavedAccounts.SelectedIndex = SavedAccounts.Items.Count - 1;
+        Account.Text = code;
+        ClearLoginPassword();
+        LoginMessage.Text = "账号已填入，请输入账号密码。";
+        Password.Focus();
     }
 
     private void CloseLoginClick(object sender, RoutedEventArgs e)
     {
         loginGeneration++;
+        Account.Clear();
         ClearLoginPassword();
         LoginMessage.Text = "";
         LoginOverlay.Visibility = Visibility.Collapsed;
         LayoutRoot.IsEnabled = true;
         LoginButton.IsEnabled = licenses is not null;
+        ImportAccountTextButton.IsEnabled = true;
+        SavedAccountRow.IsEnabled = Account.IsEnabled = RememberAccount.IsEnabled = true;
         if (session is null) ShowLoginButton.Focus();
     }
 
@@ -248,29 +403,76 @@ public partial class MainWindow : Window
     {
         if (LoginOverlay.Visibility != Visibility.Visible || !LoginButton.IsEnabled) return;
         string password = PasswordEye.IsChecked == true ? VisiblePassword.Text : Password.Password;
-        if (string.IsNullOrWhiteSpace(Account.Text) || password.Length == 0)
+        var selection = SavedAccounts.SelectedItem as RememberedAccount;
+        var existing = !string.IsNullOrEmpty(selection?.Account);
+        var account = existing ? selection!.Account : Account.Text;
+        if (string.IsNullOrWhiteSpace(account) || password.Length == 0)
         {
             LoginMessage.Text = "请输入账号和密码。";
             return;
         }
         int generation = ++loginGeneration;
-        LoginButton.IsEnabled = false;
+        LoginButton.IsEnabled = SavedAccountRow.IsEnabled = Account.IsEnabled = RememberAccount.IsEnabled = false;
+        ImportAccountTextButton.IsEnabled = false;
         LoginMessage.Text = "正在验证账号…";
-        string account = Account.Text;
+        bool remember = RememberAccount.IsChecked == true;
         ClearLoginPassword();
         try
         {
-            var subject = await Task.Run(() => administrator.Login(account, password), lifetime.Token);
+            var store = licenses!.Accounts;
+            var name = existing ? selection!.Name : account;
+            var local = OfflineAccountStore.IsCode(name) ? null :
+                await Task.Run(() => administrator.LoginLocal(name, password, administratorsOnly: selection?.IsAdministrator == true), lifetime.Token);
             if (lifetime.IsCancellationRequested || generation != loginGeneration) return;
-            RefreshManagedAccounts(subject.Id);
-            session = new(subject.Id, true, subject.IsProgrammer);
+            if (local is { IsAdministrator: false } registered)
+            {
+                var issued = await Task.Run(() => administrator.FindIssuedAccount(registered), lifetime.Token);
+                if (lifetime.IsCancellationRequested || generation != loginGeneration) return;
+                account = issued ?? (OfflineAccountStore.IsCode(account) ? account : store.InstalledCode(name) ?? name);
+            }
+            if (local?.IsAdministrator == true) account = local.Name;
+            if (local == null || OfflineAccountStore.IsCode(account))
+            {
+                var loggedIn = await Task.Run(() => store.Login(account, password, remember), lifetime.Token);
+                if (local == null && administrator.HasLocalVault && OfflineAccountStore.IsCode(account))
+                {
+                    try { local = await Task.Run(() => administrator.LoginLocal(loggedIn.Name, password), lifetime.Token); }
+                    catch (UnauthorizedAccessException) { /* A signed playback account can remain valid independently. */ }
+                    catch { loggedIn.Dispose(); throw; }
+                }
+                if (lifetime.IsCancellationRequested || generation != loginGeneration) { loggedIn.Dispose(); return; }
+                CloseLoginClick(sender, e);
+                if (local is { IsAdministrator: false } && local.Name == loggedIn.Name) localMember = local;
+                StartMember(loggedIn);
+                return;
+            }
+            if (local.IsAdministrator)
+            {
+                if (remember) store.RememberAdministrator(local.Name);
+                RefreshManagedAccounts(local.Id);
+            }
+            else
+            {
+                if (remember) store.RememberLocalMember(local.Name);
+                localMember = local;
+                memberTimer.Start();
+            }
+            session = new(local.Id, local.IsAdministrator, local.IsProgrammer);
             CloseLoginClick(sender, e);
             UpdateLayoutState();
-            Status.Text = subject.IsProgrammer ? "程序员已离线登录。" : "管理员已离线登录。";
+            Status.Text = local.IsProgrammer ? "程序员已离线登录。" :
+                local.IsAdministrator ? "管理员已离线登录。" : $"{local.Name} 已登录本机成员账号。";
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception error) { if (generation == loginGeneration) LoginMessage.Text = error.Message; }
-        finally { if (generation == loginGeneration) LoginButton.IsEnabled = true; }
+        finally
+        {
+            if (generation == loginGeneration)
+            {
+                LoginButton.IsEnabled = SavedAccountRow.IsEnabled = Account.IsEnabled = RememberAccount.IsEnabled = true;
+                ImportAccountTextButton.IsEnabled = true;
+            }
+        }
     }
 
     private async void OpenClick(object sender, RoutedEventArgs e)
@@ -490,7 +692,6 @@ public partial class MainWindow : Window
         StopButton.IsEnabled = true;
         FileNameLabel.Text = entry.FileName;
         ResolutionLabel.Visibility = Visibility.Collapsed;
-        VideoAuthorLabel.Visibility = Visibility.Collapsed;
         FileBadge.ToolTip = entry.Location;
         SourceLabel.Text = entry.Archived is null ? "本地视频" : "ZIP 视频";
         Status.Text = automatic ? "正在预加载下一节…" : "正在获取播放许可…";
@@ -528,7 +729,7 @@ public partial class MainWindow : Window
                 }
                 catch (UnauthorizedAccessException) { }
             }
-            var (key, expires, author) = owned ?? await OpenMemberVideo(store, header.MediaId, cancel.Token, startSignal);
+            var (key, expires, _) = owned ?? await OpenMemberVideo(store, header.MediaId, cancel.Token, startSignal);
             EncryptedVideoReader reader;
             try
             {
@@ -538,17 +739,13 @@ public partial class MainWindow : Window
             finally { CryptographicOperations.ZeroMemory(key); }
             offlinePlayback = true;
             SourceLabel.Text = "加密视频";
-            VideoAuthorLabel.Text = $"加密者：{author}";
-            VideoAuthorLabel.ToolTip = VideoAuthorLabel.Text;
-            VideoAuthorLabel.Visibility = Visibility.Visible;
-            string playingStatus = $"正在离线播放 · 加密者：{author}";
             using (reader)
             using (var monitorCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancel.Token))
             {
                 var monitor = MonitorAsync(expires, cancel, monitorCancellation.Token);
                 try
                 {
-                    await PlayStreamAsync(reader, header.Format, entry, startSignal, playingStatus, cancel.Token);
+                    await PlayStreamAsync(reader, header.Format, entry, startSignal, "正在离线播放", cancel.Token);
                     Status.Text = "播放结束。";
                 }
                 finally
@@ -587,6 +784,7 @@ public partial class MainWindow : Window
     {
         var engine = new Playback(Speeds[Speed.SelectedIndex])
         {
+            UseGpu = (RenderCapability.Tier >> 16) > 0 && RenderOptions.ProcessRenderMode != RenderMode.SoftwareOnly,
             Looping = Loop.IsChecked == true,
             Volume = muted ? 0 : (float)(Volume.Value / 100)
         };
@@ -638,7 +836,7 @@ public partial class MainWindow : Window
             {
                 VerifyPlaybackProtection();
                 if (DateTimeOffset.UtcNow >= expires || elapsed.Elapsed >= expires - start)
-                    throw new InvalidOperationException("离线授权已到期，请向管理员获取新的授权文件。");
+                    throw new InvalidOperationException("离线权限已到期，请联系管理员续期。");
                 await Task.Delay(TimeSpan.FromSeconds(1), ct);
             }
         }
@@ -658,24 +856,63 @@ public partial class MainWindow : Window
             throw new InvalidOperationException("录屏保护不可用，播放已停止。");
     }
 
-    private void Draw(VideoFrame frame, double position, double duration)
+    private unsafe void Draw(VideoFrame frame, double position, double duration)
     {
         if (playbackCancellation?.IsCancellationRequested != false) return;
         VerifyPlaybackProtection();
-        if (surface?.PixelWidth != frame.Width || surface.PixelHeight != frame.Height)
+        if (frame.TextureFrame != null)
         {
-            ClearScreen();
-            surface = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
-            Screen.Source = surface;
-            ResolutionLabel.Text = VideoResolution.Describe(frame.Width, frame.Height);
-            ResolutionLabel.Visibility = Visibility.Visible;
+            try
+            {
+                if (gpuSurface?.Matches(frame) != true)
+                {
+                    ClearScreen();
+                    gpuSurface = new GpuVideoSurface(window, frame);
+                }
+                gpuSurface.Present(frame);
+                if (Screen.Source != gpuSurface.Image)
+                {
+                    Screen.Source = gpuSurface.Image;
+                    ShowVideoMode(frame, "GPU 硬解与渲染", gpuSurface.Adapter + " · D3D11VA");
+                }
+            }
+            catch (Exception error) when (error is SharpGen.Runtime.SharpGenException or
+                System.Runtime.InteropServices.COMException or ArgumentException or InvalidOperationException or
+                NotSupportedException or DllNotFoundException or EntryPointNotFoundException or GpuPlaybackException)
+            {
+                ClearScreen();
+                throw new GpuPlaybackException("显卡渲染不可用：" + error.Message, error);
+            }
         }
-        surface.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Pixels, frame.Width * 4, 0);
+        else
+        {
+            if (surface?.PixelWidth != frame.Width || surface.PixelHeight != frame.Height)
+            {
+                ClearScreen();
+                surface = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
+                Screen.Source = surface;
+                ShowVideoMode(frame, "CPU 软解", playback?.GpuFallback ?? "当前设备或视频格式未启用硬件解码");
+            }
+            surface.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Pixels, frame.Width * 4, 0);
+        }
         if (!seeking) PublishProgress(position, duration);
+    }
+
+    private void ShowVideoMode(VideoFrame frame, string mode, string detail)
+    {
+        ResolutionLabel.Text = $"{VideoResolution.Describe(frame.Width, frame.Height)} · {mode}";
+        ResolutionLabel.ToolTip = detail;
+        ResolutionLabel.Visibility = Visibility.Visible;
     }
 
     private unsafe void ClearScreen()
     {
+        if (gpuSurface != null)
+        {
+            Screen.Source = null;
+            gpuSurface.Dispose();
+            gpuSurface = null;
+        }
         if (surface is null) return;
         surface.Lock();
         try
@@ -806,8 +1043,9 @@ public partial class MainWindow : Window
             WindowState = WindowState.Normal;
             ResizeMode = previousResizeMode;
             WindowStyle = previousWindowStyle;
+            WindowChrome.SetWindowChrome(this, previousWindowChrome);
             WindowState = previousWindowState;
-            LayoutRoot.Margin = new Thickness(24, 0, 24, 0);
+            Workspace.SetResourceReference(MarginProperty, "WorkspaceMargin");
             Header.Visibility = Visibility.Visible;
             FullscreenButton.Content = "全屏";
         }
@@ -815,12 +1053,14 @@ public partial class MainWindow : Window
         {
             previousWindowState = WindowState;
             previousWindowStyle = WindowStyle;
+            previousWindowChrome = WindowChrome.GetWindowChrome(this);
             previousResizeMode = ResizeMode;
             WindowState = WindowState.Normal;
+            WindowChrome.SetWindowChrome(this, null);
             WindowStyle = WindowStyle.None;
             ResizeMode = ResizeMode.NoResize;
             WindowState = WindowState.Maximized;
-            LayoutRoot.Margin = new Thickness(0);
+            Workspace.Margin = new Thickness(0);
             Header.Visibility = Visibility.Collapsed;
             FullscreenButton.Content = "退出全屏";
         }
@@ -838,14 +1078,19 @@ public partial class MainWindow : Window
         bool isAdmin = session?.IsAdministrator == true;
         bool openingOrPlaying = playbackCancellation is not null;
         LoginPanel.Visibility = loggedIn ? Visibility.Collapsed : Visibility.Visible;
-        ShowLoginButton.Visibility = loggedIn ? Visibility.Collapsed : Visibility.Visible;
-        LogoutButton.Visibility = RoleBadge.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
+        bool signedIn = isAdmin || member != null || localMember != null;
+        ShowLoginButton.Visibility = signedIn || openingOrPlaying ? Visibility.Collapsed : Visibility.Visible;
+        RoleBadge.Visibility = signedIn ? Visibility.Visible : Visibility.Collapsed;
+        LogoutButton.Content = signedIn ? "退出登录" : "返回首页";
+        LogoutButton.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
         PlaybackControls.Visibility = playback is not null ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetRow(PlaybackControls, playback is null ? 1 : 0);
-        RoleName.Text = session?.IsProgrammer == true ? "程序员" : isAdmin ? "管理员" : "普通成员";
+        RoleName.Text = session?.IsProgrammer == true ? "程序员" : isAdmin ? "管理员" : member?.Remaining ?? "普通成员";
+        RoleName.ToolTip = member?.Name ?? localMember?.Name;
         CreateAdministratorOption.Visibility = session?.IsProgrammer == true ? Visibility.Visible : Visibility.Collapsed;
         ImportToolbarButton.Visibility = loggedIn && !fullscreen ? Visibility.Visible : Visibility.Collapsed;
         PasswordToolbarButton.Visibility = loggedIn && !isAdmin && !fullscreen ? Visibility.Visible : Visibility.Collapsed;
+        PhoneAccountButton.Visibility = (member != null || localMember != null) && !fullscreen ? Visibility.Visible : Visibility.Collapsed;
         PlaylistActions.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
         RecordButton.Visibility = loggedIn ? Visibility.Visible : Visibility.Collapsed;
         UpdateSidePanels();
@@ -856,7 +1101,7 @@ public partial class MainWindow : Window
             FileNameLabel.Text = loggedIn ? "我的视频" : "加密视频播放器";
             FileBadge.ToolTip = null;
             SourceLabel.Text = loggedIn ? "本地播放   /   离线授权" : "离线播放";
-            VideoAuthorLabel.Visibility = ResolutionLabel.Visibility = Visibility.Collapsed;
+            ResolutionLabel.Visibility = Visibility.Collapsed;
         }
         EmptyHint.Text = loggedIn ? "选择要播放的视频" : "离线视频播放器";
         FormatHint.Text = loggedIn ? "支持 MP4、MKV 和 .svideo" : "支持本地 MP4、MKV 和加密 .svideo 文件";
@@ -867,12 +1112,44 @@ public partial class MainWindow : Window
         Footer.Visibility = fullscreen ? Visibility.Collapsed : Visibility.Visible;
     }
 
+    private void MinimizeWindowClick(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
+
+    private void MaximizeWindowClick(object sender, RoutedEventArgs e)
+    {
+        if (WindowState == WindowState.Maximized) SystemCommands.RestoreWindow(this);
+        else SystemCommands.MaximizeWindow(this);
+    }
+
+    private void CloseWindowClick(object sender, RoutedEventArgs e) => SystemCommands.CloseWindow(this);
+
+    private void OnWindowStateChanged(object? sender, EventArgs e)
+    {
+        if (MaximizeWindowButton is null) return;
+        bool maximized = WindowState == WindowState.Maximized;
+        string action = maximized ? "还原窗口" : "最大化";
+        MaximizeWindowButton.ToolTip = action;
+        AutomationProperties.SetName(MaximizeWindowButton, action);
+        MaximizeWindowGlyph.Data = Geometry.Parse(maximized
+            ? "M 3,3 V 0 H 11 V 8 H 8 M 0,3 H 8 V 11 H 0 Z"
+            : "M 0,0 H 10 V 10 H 0 Z");
+    }
+
+    private void ToggleSidePanelClick(object sender, RoutedEventArgs e)
+    {
+        sidePanelCollapsed = !sidePanelCollapsed;
+        UpdateSidePanels();
+    }
+
     private void UpdateSidePanels()
     {
         bool showAdmin = session?.IsAdministrator == true && !fullscreen;
         bool showPlaylist = session is not null && playlist.Count > 0 && !fullscreen;
-        bool showTools = showAdmin || showPlaylist;
-        if (SidePanels.IsVisible) toolsWidth = ToolsColumn.Width.Value;
+        bool hasTools = showAdmin || showPlaylist;
+        bool showTools = hasTools && !sidePanelCollapsed;
+        SidePanelButton.Visibility = hasTools ? Visibility.Visible : Visibility.Collapsed;
+        SidePanelButton.Content = sidePanelCollapsed ? "展开侧栏" : "收起侧栏";
+        SidePanelButton.ToolTip = sidePanelCollapsed ? "展开右侧功能栏" : "收起右侧功能栏";
+        if (SidePanels.Visibility == Visibility.Visible) toolsWidth = ToolsColumn.Width.Value;
         SidePanels.Visibility = PanelSplitter.Visibility = showTools ? Visibility.Visible : Visibility.Collapsed;
         ToolsColumn.MinWidth = showTools ? 310 : 0;
         ToolsColumn.Width = showTools ? new GridLength(toolsWidth) : GridLength.Auto;
@@ -881,7 +1158,10 @@ public partial class MainWindow : Window
         PlaylistPanel.Visibility = showPlaylist ? Visibility.Visible : Visibility.Collapsed;
         PlaylistRow.Height = showPlaylist ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
         AdminRow.Height = showAdmin ? new GridLength(1.35, GridUnitType.Star) : new GridLength(0);
-        AdminPanel.Margin = new Thickness(0, showAdmin && showPlaylist ? 12 : 0, 0, 0);
+        if (showAdmin && showPlaylist)
+            AdminPanel.SetResourceReference(MarginProperty, "StackedPanelMargin");
+        else
+            AdminPanel.ClearValue(MarginProperty);
     }
 
     private void PanelResized(object sender, System.Windows.Controls.Primitives.DragCompletedEventArgs e) =>
@@ -897,6 +1177,16 @@ public partial class MainWindow : Window
     private void OnPlaybackKey(object sender, KeyEventArgs e)
     {
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (RecordingOverlay.IsVisible)
+        {
+            if (key == Key.Escape) { CloseRecordingDrawer(); e.Handled = true; }
+            return;
+        }
+        if (GrantOverlay.IsVisible)
+        {
+            if (key == Key.Escape) { CloseGrant(); e.Handled = true; }
+            return;
+        }
         if (LoginOverlay.Visibility == Visibility.Visible)
         {
             if (key == Key.Escape)
@@ -1038,7 +1328,7 @@ public partial class MainWindow : Window
             EnsureDestinationAvailable(destination);
 
             var id = Guid.NewGuid();
-            var key = RandomNumberGenerator.GetBytes(32);
+            var key = administrator.CreateVideoKey(admin, id);
             string staging = destination + "." + id.ToString("N") + ".partial";
             try
             {
@@ -1180,51 +1470,6 @@ public partial class MainWindow : Window
         return summary + Environment.NewLine + $"输出文件夹：{folder}";
     });
 
-    private async void IssueLicenseClick(object sender, RoutedEventArgs e)
-    {
-        if (session?.IsAdministrator != true) return;
-        if (ManagedAccounts.SelectedItem is not OfflineAdministrator.ManagedAccount { IsAdministrator: false, Enabled: true } member)
-        {
-            Status.Text = "请先选择一位已启用的普通成员。";
-            return;
-        }
-        if (!int.TryParse(LicenseDays.Text, out int days) || days is < 1 or > 3650)
-        {
-            Status.Text = "有效天数须为 1–3650 天。";
-            return;
-        }
-        var videos = new OpenFileDialog { Title = "选择要授权的视频（可多选）",
-            Filter = "加密视频 (*.svideo)|*.svideo", Multiselect = true };
-        if (videos.ShowDialog(this) != true) return;
-        var request = new OpenFileDialog { Title = "选择成员发来的设备申请", Filter = "设备申请 (*.svrequest)|*.svrequest" };
-        if (request.ShowDialog(this) != true) return;
-        var output = new SaveFileDialog { Filter = "离线授权 (*.svlicense)|*.svlicense",
-            DefaultExt = ".svlicense", FileName = "视频播放授权" };
-        if (output.ShowDialog(this) != true) return;
-        await RunAdminAsync((admin, ct) => Task.Run(() =>
-        {
-            if (!Path.GetExtension(output.FileName).Equals(".svlicense", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("授权文件的扩展名须为 .svlicense。");
-            var ids = new HashSet<Guid>();
-            foreach (string video in videos.FileNames)
-            {
-                ct.ThrowIfCancellationRequested();
-                using var input = File.OpenRead(video);
-                ids.Add(VideoHeader.Read(input).MediaId);
-            }
-            using var requestStream = File.OpenRead(request.FileName);
-            using var device = OfflineLicense.OpenDeviceRequest(requestStream);
-            var bytes = administrator.Issue(admin, member.Account, ids, days, issuer, device);
-            try
-            {
-                ct.ThrowIfCancellationRequested();
-                OfflineLicenseStore.WriteFile(output.FileName, bytes);
-                return $"已签发 {ids.Count} 部视频的授权，有效期 {days} 天：{output.FileName}";
-            }
-            finally { CryptographicOperations.ZeroMemory(bytes); }
-        }, ct));
-    }
-
     private void RefreshManagedAccounts(Guid actor)
     {
         var selected = (ManagedAccounts.SelectedItem as OfflineAdministrator.ManagedAccount)?.Account;
@@ -1244,6 +1489,8 @@ public partial class MainWindow : Window
         {
             await Task.Run(() => administrator.Create(actor, account, password, asAdmin), ct);
             RefreshManagedAccounts(actor);
+            ManagedAccounts.SelectedItem = ManagedAccounts.Items.Cast<OfflineAdministrator.ManagedAccount>()
+                .FirstOrDefault(user => user.Account == Protocol.Account(account));
             NewAccount.Clear();
             return asAdmin ? "管理员已创建。" : "普通成员已创建。";
         });
@@ -1251,12 +1498,13 @@ public partial class MainWindow : Window
 
     private async void ToggleAccountClick(object sender, RoutedEventArgs e)
     {
+        AccountBubble.IsOpen = false;
         if (ManagedAccounts.SelectedItem is not OfflineAdministrator.ManagedAccount target) return;
         await RunAdminAsync(async (actor, ct) =>
         {
             await Task.Run(() => administrator.SetEnabled(actor, target.Account, !target.Enabled), ct);
             RefreshManagedAccounts(actor);
-            return target.Enabled ? "账号已停用，已发出的离线许可在到期前仍可用。" : "账号已启用。";
+            return target.Enabled ? "账号已停用，已发出的离线权限仍然有效。" : "账号已启用。";
         });
     }
 
@@ -1276,7 +1524,11 @@ public partial class MainWindow : Window
         catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
         catch (Exception error)
         {
-            if (!cancel.IsCancellationRequested) Status.Text = error.Message;
+            if (!cancel.IsCancellationRequested)
+            {
+                Status.Text = error.Message;
+                if (GrantOverlay.IsVisible) GrantFeedback.Text = error.Message;
+            }
         }
         finally
         {
@@ -1287,12 +1539,18 @@ public partial class MainWindow : Window
 
     private void LogoutClick(object sender, RoutedEventArgs e)
     {
+        bool signedIn = session?.IsAdministrator == true || member != null || localMember != null;
+        memberTimer.Stop();
+        member?.Dispose();
+        member = null;
+        localMember = null;
         recordingStop?.Cancel();
         playbackCancellation?.Cancel();
         ClearScreen();
         session = null;
         playbackRequest++;
         playlist.Clear();
+        sidePanelCollapsed = false;
         PlaylistList.ItemsSource = null;
         adminCancellation?.Cancel();
         AdminPanel.Visibility = Visibility.Collapsed;
@@ -1304,13 +1562,15 @@ public partial class MainWindow : Window
         LogoutButton.Visibility = Visibility.Collapsed;
         UpdateLayoutState();
         ShowLoginButton.Focus();
-        Status.Text = "已退出登录。";
+        Status.Text = signedIn ? "已退出登录。" : "已返回首页，本机授权仍保留。";
     }
 
     private void OnClosed(object? sender, EventArgs e)
     {
         controlsIdleTimer.Stop();
         lifetime.Cancel();
+        memberTimer.Stop();
+        member?.Dispose();
         ClearScreen();
     }
 }

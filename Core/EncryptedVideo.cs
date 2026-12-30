@@ -147,7 +147,7 @@ public static class EncryptedVideoWriter
 public sealed class EncryptedVideoReader : Stream
 {
     private readonly Stream input;
-    private readonly AesGcm aes;
+    private readonly IVideoBlockDecryptor decryptor;
     private readonly byte[] encoded = new byte[VideoHeader.Size];
     private readonly byte[] plain;
     private readonly byte[] cipher;
@@ -158,6 +158,10 @@ public sealed class EncryptedVideoReader : Stream
     public VideoHeader Header { get; }
 
     public EncryptedVideoReader(Stream input, byte[] key, Guid expectedMedia)
+        : this(input, key, expectedMedia, static key => new AesGcmVideoDecryptor(key)) { }
+
+    internal EncryptedVideoReader(Stream input, byte[] key, Guid expectedMedia,
+        Func<byte[], IVideoBlockDecryptor> createDecryptor)
     {
         this.input = input;
         input.Position = 0;
@@ -169,11 +173,11 @@ public sealed class EncryptedVideoReader : Stream
         Span<byte> tag = stackalloc byte[VideoHeader.TagSize];
         input.ReadExactly(tag);
         VideoHeader.Nonce(nonce, 0);
-        aes = new AesGcm(key, VideoHeader.TagSize);
-        try { aes.Decrypt(nonce, [], tag, [], encoded); }
-        catch { aes.Dispose(); throw; }
         plain = new byte[Header.BlockSize];
         cipher = new byte[Header.BlockSize];
+        decryptor = createDecryptor(key);
+        try { decryptor.Decrypt(nonce, [], tag, [], encoded); }
+        catch { decryptor.Dispose(); throw; }
     }
 
     public override int Read(Span<byte> destination)
@@ -204,7 +208,7 @@ public sealed class EncryptedVideoReader : Stream
         input.ReadExactly(cipher.AsSpan(0, size));
         input.ReadExactly(tag);
         VideoHeader.Nonce(nonce, block + 1);
-        aes.Decrypt(nonce, cipher.AsSpan(0, size), tag, plain.AsSpan(0, size), encoded);
+        decryptor.Decrypt(nonce, cipher.AsSpan(0, size), tag, plain.AsSpan(0, size), encoded);
         cachedBlock = block;
     }
 
@@ -236,9 +240,27 @@ public sealed class EncryptedVideoReader : Stream
         {
             disposed = true;
             CryptographicOperations.ZeroMemory(plain);
-            aes.Dispose();
-            input.Dispose();
+            try { decryptor.Dispose(); }
+            finally { input.Dispose(); }
         }
         base.Dispose(disposing);
     }
+}
+
+
+internal interface IVideoBlockDecryptor : IDisposable
+{
+    void Decrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag,
+        Span<byte> plaintext, byte[] associatedData);
+}
+
+internal sealed class AesGcmVideoDecryptor(byte[] key) : IVideoBlockDecryptor
+{
+    private readonly AesGcm aes = new(key, VideoHeader.TagSize);
+
+    public void Decrypt(ReadOnlySpan<byte> nonce, ReadOnlySpan<byte> ciphertext, ReadOnlySpan<byte> tag,
+        Span<byte> plaintext, byte[] associatedData) =>
+        aes.Decrypt(nonce, ciphertext, tag, plaintext, associatedData);
+
+    public void Dispose() => aes.Dispose();
 }

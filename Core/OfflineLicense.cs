@@ -13,9 +13,9 @@ public static class OfflineLicense
     public const int MaxBytes = 1024 * 1024;
 
     public static byte[] Issue(Dictionary<Guid, OfflineVideoAccess> videos, string member, int days, RSA issuer,
-        RSA device, DateTimeOffset now)
+        RSA device, DateTimeOffset now, DateTimeOffset? end = null)
     {
-        if (days is < 1 or > 3650) throw new ArgumentOutOfRangeException(nameof(days), "有效天数须为 1–3650。");
+        var expires = OfflineTerm.End(now, days, end);
         if (videos.Count is < 1 or > MaxVideos || videos.Any(item => item.Key == Guid.Empty || item.Value.Key.Length != 32))
             throw new ArgumentException("请选择 1–1000 部有效的加密视频。");
         var wrapped = videos.ToDictionary(item => item.Key, item => item.Value with
@@ -23,7 +23,7 @@ public static class OfflineLicense
             Key = device.Encrypt(item.Value.Key, RSAEncryptionPadding.OaepSHA256)
         });
         var permission = new OfflinePermission(Guid.NewGuid(), member, Protocol.Device(device.ExportSubjectPublicKeyInfo()),
-            now, now.AddDays(days), wrapped);
+            now, expires, wrapped);
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(permission);
         try
         {
@@ -52,7 +52,7 @@ public static class OfflineLicense
                 permission.Videos.Any(item => item.Key == Guid.Empty || item.Value?.Key is not { Length: 256 } ||
                     string.IsNullOrWhiteSpace(item.Value.Author)) ||
                 permission.Expires <= permission.Issued ||
-                (permission.Expires - permission.Issued).TotalDays > 3650 ||
+                permission.Expires != DateTimeOffset.MaxValue && (permission.Expires - permission.Issued).TotalDays > 3650 ||
                 permission.Issued - now > TimeSpan.FromMinutes(5) || now >= permission.Expires)
             {
                 if (permission?.Videos is { } videos) Clear(videos);
@@ -98,7 +98,58 @@ public static class OfflineLicense
 
 public sealed class OfflineLicenseStore(string directory, string issuerPublicKey, Func<RSA> openDevice)
 {
+    public OfflineAccountStore Accounts { get; } = new(directory, issuerPublicKey, openDevice);
     public OfflinePlaybackPassword PlaybackPassword { get; } = new(Path.Combine(directory, "playback-password.dat"));
+    private string LastImport => Path.Combine(directory, "last-import.dat");
+
+    private Guid LastImportedId()
+    {
+        try
+        {
+            using var stream = File.OpenRead(LastImport);
+            if (stream.Length != 16) return Guid.Empty;
+            Span<byte> id = stackalloc byte[16];
+            stream.ReadExactly(id);
+            return new Guid(id);
+        }
+        catch (Exception error) when (InvalidCopy(error)) { return Guid.Empty; }
+    }
+
+    // Imports are private, signed copies. Never persist an external path or a decrypted video key.
+    public OfflinePermission? RestoreLast()
+    {
+        if (!Directory.Exists(directory) || string.IsNullOrWhiteSpace(issuerPublicKey)) return null;
+        var last = LastImportedId();
+        var files = new DirectoryInfo(directory).EnumerateFiles("*.svlicense")
+            .OrderByDescending(file => last != Guid.Empty && file.Name == last.ToString("N") + ".svlicense")
+            .ThenByDescending(file => file.LastWriteTimeUtc).ToArray();
+        if (files.Length == 0) return null;
+        using var issuer = OpenIssuer();
+        using var device = openDevice();
+        string id = Protocol.Device(device.ExportSubjectPublicKeyInfo());
+        foreach (var file in files)
+        {
+            try
+            {
+                using var input = file.OpenRead();
+                var permission = ReadPermission(input, issuer);
+                OfflineLicense.Clear(permission.Videos);
+                if (permission.Device == id) return permission;
+            }
+            catch (Exception error) when (InvalidCopy(error)) { }
+        }
+        return null;
+    }
+
+    private static bool InvalidCopy(Exception error) => error is IOException or InvalidDataException or
+        UnauthorizedAccessException or JsonException or CryptographicException;
+
+    private static OfflinePermission ReadPermission(Stream input, RSA issuer)
+    {
+        byte[] bytes = OfflineLicense.Read(input);
+        try { return OfflineLicense.Verify(bytes, issuer, DateTimeOffset.UtcNow); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
 
     public OfflinePermission Import(Stream input)
     {
@@ -113,14 +164,28 @@ public sealed class OfflineLicenseStore(string directory, string issuerPublicKey
                 throw new InvalidDataException("授权属于其他设备，请使用本机的设备申请文件重新签发。");
             Directory.CreateDirectory(directory);
             WriteFile(Path.Combine(directory, permission.Id.ToString("N") + ".svlicense"), bytes);
+            // Older installations and stores without a readable index fall back to file timestamps.
+            try { WriteFile(LastImport, permission.Id.ToByteArray()); }
+            catch (Exception error) when (InvalidCopy(error)) { }
             return permission;
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    public (byte[] Key, DateTimeOffset Expires, string Author) Open(Guid video, string? password = null)
+    public (byte[] Key, DateTimeOffset Expires, string Author) Open(Guid video, string? password = null, OfflineMember? member = null) =>
+        OpenCore(video, password, member, member?.Name);
+
+    public (byte[] Key, DateTimeOffset Expires, string Author) OpenForLocalMember(Guid video, string name, string? password) =>
+        OpenCore(video, password, null, name);
+
+    private (byte[] Key, DateTimeOffset Expires, string Author) OpenCore(Guid video, string? password,
+        OfflineMember? member, string? memberName)
     {
         PlaybackPassword.Verify(password);
+        member?.CheckDate();
+        // A library account can derive a candidate for any ID. Check explicit device grants first.
+        if (member != null && (!Directory.Exists(directory) || !Directory.EnumerateFiles(directory, "*.svlicense").Any()))
+            return member.Open(video);
         using var issuer = OpenIssuer();
         using var device = openDevice();
         string deviceId = Protocol.Device(device.ExportSubjectPublicKeyInfo());
@@ -135,35 +200,31 @@ public sealed class OfflineLicenseStore(string directory, string issuerPublicKey
                     try
                     {
                         using var source = File.OpenRead(path);
-                        byte[] bytes = OfflineLicense.Read(source);
+                        var permission = ReadPermission(source, issuer);
                         try
                         {
-                            var permission = OfflineLicense.Verify(bytes, issuer, DateTimeOffset.UtcNow);
-                            try
+                            if (permission.Device != deviceId || permission.Expires <= expiry ||
+                                (memberName != null && permission.Member != memberName) ||
+                                !permission.Videos.TryGetValue(video, out var candidate)) continue;
+                            var unwrapped = device.Decrypt(candidate.Key, RSAEncryptionPadding.OaepSHA256);
+                            if (unwrapped.Length != 32)
                             {
-                                if (permission.Device == deviceId && permission.Expires > expiry &&
-                                    permission.Videos.TryGetValue(video, out var candidate))
-                                {
-                                    var unwrapped = device.Decrypt(candidate.Key, RSAEncryptionPadding.OaepSHA256);
-                                    if (unwrapped.Length != 32)
-                                    {
-                                        CryptographicOperations.ZeroMemory(unwrapped);
-                                        continue;
-                                    }
-                                    if (key is not null) CryptographicOperations.ZeroMemory(key);
-                                    key = unwrapped;
-                                    author = candidate.Author;
-                                    expiry = permission.Expires;
-                                }
+                                CryptographicOperations.ZeroMemory(unwrapped);
+                                continue;
                             }
-                            finally { OfflineLicense.Clear(permission.Videos); }
+                            if (key is not null) CryptographicOperations.ZeroMemory(key);
+                            key = unwrapped;
+                            author = candidate.Author;
+                            expiry = permission.Expires;
                         }
-                        finally { CryptographicOperations.ZeroMemory(bytes); }
+                        finally { OfflineLicense.Clear(permission.Videos); }
                     }
-                    catch (Exception error) when (error is IOException or InvalidDataException or JsonException or CryptographicException) { }
+                    catch (Exception error) when (InvalidCopy(error)) { }
                 }
+            if (member != null && key == null) return member.Open(video);
+            if (member != null && member.Expires < expiry) expiry = member.Expires;
             return key is null
-                ? throw new InvalidOperationException("此视频缺少有效的离线授权，请向管理员获取或更新 .svlicense。")
+                ? throw new InvalidOperationException("此视频缺少有效授权，请登录离线账号或导入授权文件。")
                 : (key.ToArray(), expiry, author);
         }
         finally { if (key is not null) CryptographicOperations.ZeroMemory(key); }
